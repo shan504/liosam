@@ -67,8 +67,10 @@ class CorridorCommands(unittest.TestCase):
         tested.grid = road()
         self.assertFalse(tested.check((3., 0., 0.), (.3, 0., 0.), .01))
         tested.accept_info(NS(type=0, base=0., multiplier=1., filter_mask_topic=tested.MASK_TOPIC))
-        for age in (.51, -.11, float('nan')):
+        for age in (.601, -.11, float('nan')):
             self.assertFalse(tested.check((3., 0., 0.), (.3, 0., 0.), age))
+        for age in (.31, .40, .60):
+            self.assertTrue(tested.check((3., 0., 0.), (.3, 0., 0.), age))
         self.assertTrue(tested.check((3., 0., 0.), (.3, 0., 0.), .01))
         tested.accept_info(NS(type=1, base=0., multiplier=1., filter_mask_topic=tested.MASK_TOPIC))
         self.assertFalse(tested.check((3., 0., 0.), (.3, 0., 0.), .01))

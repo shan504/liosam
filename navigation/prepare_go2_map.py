@@ -67,7 +67,14 @@ def cache_key(version, inputs, *, geometry_only=False):
                  *[GO2 / p for p in ('geometry.py', 'grid_io.py', 'ground.py', 'terrain.py', 'live_ground.py', 'denoise.py',
                                      'free_space.py', 'navigation_grid.py',
                                      'navigation_grid.yaml', 'navigation_filter.yaml', 'map_start.py',
-                                     'mapping_store.py', 'gicp_dense.yaml')]]
+                                     'mapping_store.py')]]
+    # Only the map voxel size is consumed by trace_archive. Localization timing,
+    # scan ranges and matching settings must not invalidate a completed map.
+    dense = yaml.safe_load((GO2 / 'gicp_dense.yaml').read_text())['go2_gicp']['ros__parameters']
+    voxel = float(dense['map_voxel_size'])
+    if not np.isfinite(voxel) or voxel <= 0:
+        raise ValueError('map_voxel_size must be finite and positive')
+    digest.update(repr(('map_voxel_size', voxel)).encode())
     if geometry_only:
         # Only these boundary primitives contribute to the expensive geometry.
         # Gradient/export-policy fixes must not reaggregate millions of points.

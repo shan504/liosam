@@ -181,12 +181,18 @@ class DisplayCloudGeometry(unittest.TestCase):
                     pass
 
             def spin(node):
-                self.assertEqual(set(node.subs), {'/map_cloud',display_cloud.OBSTACLE_TOPIC,'/localization/valid'})
+                self.assertEqual(set(node.subs), {'/map_cloud',display_cloud.OBSTACLE_TOPIC,'/localization/valid', display_cloud.SOURCE_TOPIC})
                 self.assertEqual(node.timers[0][0], .2)
                 node.subs['/localization/valid'][0](NS(data=True))
                 retained = node.pubs[display_cloud.MAP_TOPIC].qos
                 self.assertEqual(retained.durability, 'transient_local')
                 self.assertEqual(retained.reliability, 'reliable')
+                grid_qos = node.pubs[display_cloud.GLOBAL_TOPIC].qos
+                self.assertEqual(grid_qos.durability, 'transient_local')
+                self.assertEqual(grid_qos.reliability, 'reliable')
+                grid = NS(header=NS(frame_id='map', stamp=NS(sec=7,nanosec=0)), data=[0,99,100,-1])
+                node.subs[display_cloud.SOURCE_TOPIC][0](grid)
+                self.assertIs(node.pubs[display_cloud.GLOBAL_TOPIC].messages[0], grid)
                 original = message([[1,2,-.3],[3,4,.2]])
                 node.subs['/map_cloud'][0](original)
                 node.subs[display_cloud.OBSTACLE_TOPIC][0](message([[5,6,.3]], frame='base_link', stamp=(7,1)))
@@ -246,7 +252,7 @@ class DisplayCloudGeometry(unittest.TestCase):
 
             mods = {}
             for name in ('rclpy','rclpy.node','rclpy.qos','sensor_msgs','sensor_msgs.msg',
-                         'std_msgs','std_msgs.msg','ros_cloud','rclpy.time','tf2_ros'):
+                         'std_msgs','std_msgs.msg','nav_msgs','nav_msgs.msg','ros_cloud','rclpy.time','tf2_ros'):
                 mods[name] = ModuleType(name)
             mods['rclpy'].init = lambda:None
             mods['rclpy'].spin = spin
@@ -272,7 +278,9 @@ class DisplayCloudGeometry(unittest.TestCase):
             mods['tf2_ros'].TransformListener = lambda *args: None
             mods['tf2_ros'].TransformException = FakeTransformException
             mods['sensor_msgs.msg'].PointCloud2 = object
+            mods['nav_msgs.msg'].OccupancyGrid = object
             mods['std_msgs.msg'].Bool = object
+            mods['std_msgs.msg'].Header = NS
             mods['ros_cloud'].xyz_message = lambda header, points:NS(header=copy.deepcopy(header), points=points.copy())
             with patch.dict(sys.modules, mods), patch.object(display_cloud.time, 'monotonic', return_value=100.):
                 display_cloud.main()

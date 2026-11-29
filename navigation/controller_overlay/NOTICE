@@ -1,0 +1,8 @@
+This overlay subclasses the installed Nav2 RotationShimController. Its orchestration
+follows the official Navigation2 Humble rotation-shim state machine, with sampled
+path transforms evaluated at the measured controller pose time instead of now().
+Upstream: https://github.com/ros-navigation/navigation2/tree/humble/nav2_rotation_shim_controller
+Upstream copyright: Copyright (c) 2021 Samsung Research America.
+License: Apache License, Version 2.0 (included in LICENSE).
+The installed upstream implementation still owns acceleration limiting, swept
+footprint collision checks, lifecycle operations and the underlying DWB tracker.

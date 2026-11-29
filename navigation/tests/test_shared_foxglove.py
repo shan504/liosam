@@ -61,7 +61,7 @@ class SharedFoxgloveLayout(unittest.TestCase):
         self.assertTrue(topics["/navigation/display/map_obstacles"]["visible"])
         self.assertEqual(topics["/navigation/display/map_obstacles"]["colorMode"], "colormap")
         self.assertLessEqual(topics["/map"]["alpha"], .2)
-        for topic in ("/global_costmap/costmap", "/local_costmap/costmap"):
+        for topic in ("/navigation/display/global_costmap", "/local_costmap/costmap"):
             self.assertFalse(topics[topic]["visible"], topic)
 
     def test_goal_view_exposes_roads_costmaps_and_both_paths(self):
@@ -73,12 +73,15 @@ class SharedFoxgloveLayout(unittest.TestCase):
         self.assertEqual(topics["/navigation/display/map_obstacles"]["colorMode"], "colormap")
         self.assertFalse(topics["/map_cloud"]["visible"])
         self.assertNotEqual(topics["/map"]["minColor"], topics["/map"]["unknownColor"])
-        for topic in ("/global_costmap/costmap", "/local_costmap/costmap", "/plan", "/local_plan"):
+        for topic in ("/navigation/display/global_costmap", "/local_costmap/costmap", "/plan", "/local_plan"):
             self.assertTrue(topics[topic]["visible"], topic)
         self.assertNotEqual(topics["/plan"]["gradient"], topics["/local_plan"]["gradient"])
-        for topic in ("/global_costmap/costmap", "/local_costmap/costmap"):
+        for topic in ("/navigation/display/global_costmap", "/local_costmap/costmap"):
             self.assertLessEqual(topics[topic]["alpha"], .2)
         self.assertGreater(topics["/navigation/display/scan_obstacles"]["decayTime"], 0.)
+        # The original full global grid remains 1Hz for navigation; only the
+        # display relay is subscribed in the unified layout over Wi-Fi.
+        self.assertFalse(topics.get('/global_costmap/costmap', {}).get('visible', False))
 
     def test_camera_and_status_panels(self):
         image, = self.panels["Image"]

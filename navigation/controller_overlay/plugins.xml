@@ -1,0 +1,7 @@
+<library path="go2_stamped_rotation_shim">
+  <class name="go2_navigation::StampedRotationShimController"
+         type="go2_navigation::StampedRotationShimController"
+         base_class_type="nav2_core::Controller">
+    <description>Official Nav2 rotation collision checks using measured pose time.</description>
+  </class>
+</library>

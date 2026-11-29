@@ -52,6 +52,7 @@ class ControlHistory:
         self.statuses = {}
         self.plan = None
         self.grid = None
+        self.grid_poses = {}
         self.executing = False
         self.route = {}
         self.failure_latched = False
@@ -108,8 +109,8 @@ class ControlHistory:
     def local_grid(self, frame, width, height, resolution, origin, data, now, stamp=None):
         self.grid = dict(frame=frame, received=now, stamp=stamp, reason=None)
         cells = width*height
-        if frame != 'odom':
-            self.grid['reason'] = 'local costmap frame is not odom; probes unavailable'
+        if frame not in ('map', 'odom'):
+            self.grid['reason'] = 'unsupported local costmap frame; probes unavailable'
         elif width <= 0 or height <= 0 or not 0 < cells <= MAX_GRID_CELLS:
             self.grid['reason'] = 'local costmap empty or exceeds bounded cell limit'
         elif (len(data) != cells or not math.isfinite(resolution) or resolution <= 0 or
@@ -125,6 +126,12 @@ class ControlHistory:
             else:
                 self.grid.update(width=width, height=height, resolution=resolution,
                                  origin=tuple(origin), data=values)
+
+    def grid_pose(self, frame, pose, now, stamp):
+        """Actual base_footprint pose in the grid frame, never odom XY relabeled."""
+        values = finite_values(pose)
+        if values is not None and len(values) == 3 and frame in ('map', 'odom'):
+            self.grid_poses[frame] = dict(pose=values, received=now, stamp=stamp)
 
     def _command_summary(self, name, now):
         samples = self.commands[name]
@@ -157,9 +164,9 @@ class ControlHistory:
         reason = ('odom not received' if latest is None else
                   'odom frame is not odom' if latest['frame'] != 'odom' else
                   'nonfinite odom pose' if latest['pose'] is None else
-                  'odom receipt stale' if received_age > 0.5 else
+                  'odom receipt stale' if received_age > 0.6 else
                   'odom source stamp stale/future' if source_age is not None and
-                  not -0.1 <= source_age <= 0.5 else None)
+                  not -0.1 <= source_age <= 0.6 else None)
         samples = list(self.odometry)
         poses = [sample[1] for sample in samples]
         delta = [math.atan2(math.sin(b[2]-a[2]), math.cos(b[2]-a[2]))
@@ -195,7 +202,20 @@ class ControlHistory:
         result.update(cells=len(data), unknown=sum(value == -1 for value in data),
                       occupied_or_inscribed=sum(value >= 99 for value in data))
         if reason is None:
-            x, y, yaw = self.latest_odom['pose']
+            pose = self.grid_poses.get(grid['frame'])
+            if pose is not None:
+                pose_age = ros_now-pose['stamp'] if ros_now is not None else None
+                if (now-pose['received'] > .6 or pose_age is not None and
+                        not -.1 <= pose_age <= .6):
+                    result.update(available=False, reason='grid-frame base_footprint TF stale')
+                    return result
+                x, y, yaw = pose['pose']
+            elif grid['frame'] == 'odom':
+                # Compatibility for recordings predating the map-plane fix.
+                x, y, yaw = self.latest_odom['pose']
+            else:
+                result.update(available=False, reason='map-frame base_footprint TF unavailable')
+                return result
             ox, oy, origin_yaw = grid['origin']
             c, s = math.cos(origin_yaw), math.sin(origin_yaw)
             probes = []
@@ -598,7 +618,8 @@ def create_node(session_dir=None):
         def poll_tf(self):
             now, ros_now = self.now_values()
             transforms = {}
-            for parent, child in (('map', 'odom'), ('odom', 'base_link'), ('map', 'base_footprint')):
+            for parent, child in (('map', 'odom'), ('odom', 'base_link'),
+                                  ('map', 'base_footprint'), ('odom', 'base_footprint')):
                 key = parent+' -> '+child
                 try:
                     tf = self.buffer.lookup_transform(parent, child, Time())
@@ -606,9 +627,13 @@ def create_node(session_dir=None):
                     t, q = tf.transform.translation, tf.transform.rotation
                     transforms[key] = dict(available=True, stamp=source_stamp,
                         source_age_s=ros_now-source_stamp,
-                        within_nav_age_envelope=(source_stamp > 0 and -0.1 <= ros_now-source_stamp <= 0.3),
+                        within_nav_age_envelope=(source_stamp > 0 and -0.1 <= ros_now-source_stamp <= 0.6),
                         translation=finite_values((t.x, t.y, t.z)),
                         rotation=finite_values((q.x, q.y, q.z, q.w)))
+                    if child == 'base_footprint':
+                        yaw = yaw_from_quaternion((q.x, q.y, q.z, q.w))
+                        if yaw is not None:
+                            self.history.grid_pose(parent, (t.x, t.y, yaw), now, source_stamp)
                 except TransformException as error:
                     transforms[key] = dict(available=False, reason=str(error)[:256])
             self.transforms = dict(received_monotonic=now, edges=transforms)

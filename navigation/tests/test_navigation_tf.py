@@ -231,7 +231,7 @@ class NavigationTF(unittest.TestCase):
                 n.last_accepted = 494.9 if fault == 'time' else 496.
                 if fault == 'cloud':
                     n.latest = (*n.latest[:2], 498.)
-                age = 400_000_000 if fault == 'odometry' else 10_000_000
+                age = 700_000_000 if fault == 'odometry' else 10_000_000
                 angle = math.radians(121.) if fault == 'rotation' else 0.
                 body = pose_matrix([0., 0., 0.], [0., 0., math.sin(angle/2), math.cos(angle/2)])
                 if fault == 'odometry':
@@ -243,6 +243,46 @@ class NavigationTF(unittest.TestCase):
                 self.assertFalse(valid)
                 self.assertEqual(state, dict(time='registration_timeout', cloud='cloud_timeout',
                                              odometry='odometry_timeout', rotation='odometry_angle_limit')[fault])
+
+    def test_shared_patrol_policy_bridges_measured_jitter_without_restamping(self):
+        policy = yaml.safe_load((ROOT/'gicp.yaml').read_text())['go2_gicp']['ros__parameters']
+        for origin in ((0., 0., 0.), (12., -7., .8)):
+            for age in (.31, .40, .59, .60):
+                with self.subTest(map_origin=origin, source_age=age):
+                    self.reset_node()
+                    n = self.node
+                    n.p.update({key: value for key, value in policy.items() if key in n.p})
+                    n.correction[:3, 3] = origin
+                    n.odom_budget.reset(np.eye(4), self.now-1_000_000_000)
+                    accepted = n.last_accepted
+                    msg = odometry(self.now-round(age*1e9), np.eye(4))
+                    n.receive_navigation_odometry(msg)
+                    valid, state, detail = n.localization_readiness()
+                    self.assertTrue(valid, detail)
+                    self.assertEqual(state, 'tracking')
+                    edges = n.broadcaster.sendTransform.call_args.args[0]
+                    self.assertEqual([(e.header.frame_id, e.child_frame_id) for e in edges],
+                                     [('map', 'odom'), ('base_link', 'base_footprint')])
+                    self.assertTrue(all(e.header.stamp == msg.header.stamp for e in edges))
+                    self.assertEqual(n.last_accepted, accepted)
+                    self.assertEqual(n.odom_budget.distance, 0.)
+
+    def test_shared_patrol_policy_still_stops_expired_odometry(self):
+        policy = yaml.safe_load((ROOT/'gicp.yaml').read_text())['go2_gicp']['ros__parameters']
+        for age in (.601, .70, 1.01):
+            with self.subTest(source_age=age):
+                self.reset_node()
+                n = self.node
+                n.p.update({key: value for key, value in policy.items() if key in n.p})
+                n.odom_budget.reset(np.eye(4), self.now-2_000_000_000)
+                stale = transform_message()
+                stale.header = header(self.now-round(age*1e9))
+                n.buffer.set_transform(stale, 'native_tf')
+                n.receive_navigation_odometry(odometry(self.now-round(age*1e9), np.eye(4)))
+                valid, state, detail = n.localization_readiness()
+                self.assertFalse(valid, detail)
+                self.assertEqual(state, 'odometry_timeout')
+                n.broadcaster.sendTransform.assert_not_called()
 
     def test_decimates_repeats_and_never_restamps_old_measurements(self):
         n = self.node

@@ -28,6 +28,7 @@ for active in $("${docker_cmd[@]}" ps --format '{{.Names}}'); do
     esac
 done
 cache="$HOME/.cache/go2_lio_navigation"
+mkdir -p "$cache/controller"
 original="$repo/navigation/original_go2"
 runtime=$(mktemp -d "${TMPDIR:-/tmp}/go2-nav-config.XXXXXXXX")
 trap 'rm -rf -- "$runtime"' EXIT
@@ -37,10 +38,14 @@ echo '检查旧版 Nav2 插件、生成 SDK 配置，并从本次地图存档准
 prepared=$("${docker_cmd[@]}" run --rm --init --network none --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=2 -e PYTHONDONTWRITEBYTECODE=1 \
     -v "$repo:/repo:ro" -v "$original:/opt/go2_project:ro" -v "$runtime:/runtime:rw" \
-    -v "$version:/map_source:ro" -v "$cache:/cache:rw" --entrypoint /bin/bash "$image" -c '
+    -v "$version:/map_source:ro" -v "$cache:/cache:rw" \
+    -v "$cache/controller:/controller_cache:rw" --entrypoint /bin/bash "$image" -c '
         set -e
         source /opt/ros/humble/setup.bash
         source /ros2_ws/install/setup.bash
+        overlay=$(/usr/bin/python3 /repo/navigation/prepare_controller_overlay.py /controller_cache)
+        source "$overlay/env.sh"
+        printf "%s\n" "$overlay" > /runtime/controller_overlay.path
         cd /opt/go2_project/go2_3d
         for pkg in nav2_bringup pointcloud_to_laserscan robot_state_publisher foxglove_bridge; do
             ros2 pkg prefix "$pkg" >/dev/null
@@ -48,7 +53,9 @@ prepared=$("${docker_cmd[@]}" run --rm --init --network none --user "$(id -u):$(
         /usr/bin/python3 check_nav2_plugins.py >&2
         /usr/bin/python3 prepare.py --mode mapping >&2
         /usr/bin/python3 -c "import mapper, operator_bridge, obstacle_cloud, display_cloud, control_bridge, navigation_diagnostics" >&2
-        exec /usr/bin/python3 -u /repo/navigation/prepare_go2_map.py /map_source /cache')
+        prepared_map=$(/usr/bin/python3 -u /repo/navigation/prepare_go2_map.py /map_source /cache)
+        /usr/bin/python3 -u /repo/navigation/warm_runtime_map.py "$prepared_map" >&2
+        printf "%s\n" "$prepared_map"')
 [[ $prepared =~ ^/cache/(original-go2-[a-f0-9]{24})$ ]] || { echo "导航地图准备失败: $prepared" >&2; exit 1; }
 map_cache="$cache/${BASH_REMATCH[1]}"
 for file in map.pcd metadata.yaml nav.yaml nav.pgm corridor_keepout.yaml corridor_keepout.pgm; do
@@ -116,8 +123,9 @@ echo "导航事件目录 $session"
     -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 \
     -v "$dds_file:/etc/cyclonedds.xml:ro" -v "$repo:/repo:ro" -v "$original:/opt/go2_project:ro" \
     -v "$version:/map_source:ro" -v "$runtime:/runtime:ro" -v "$map_cache:/runtime/navigation_map:ro" \
+    -v "$cache/controller:/controller_cache:ro" \
     "${diagnostics_mounts[@]}" -v "$share:/run/go2_scan:ro" --entrypoint /bin/bash "$image" \
-    -c 'set -e; source /opt/ros/humble/setup.bash; source /ros2_ws/install/setup.bash; exec /usr/bin/python3 -u /repo/navigation/run_stack.py' 8>&- &
+    -c 'set -e; source /opt/ros/humble/setup.bash; source /ros2_ws/install/setup.bash; source "$(cat /runtime/controller_overlay.path)/env.sh"; exec /usr/bin/python3 -u /repo/navigation/run_stack.py' 8>&- &
 docker_pid=$!
 # Both processes are critical. Cleanup revokes the lease before stopping the host sensor.
 set +e

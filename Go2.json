@@ -64,7 +64,7 @@
           "flatColor": "#36e5ffff",
           "decayTime": 0
         },
-        "/global_costmap/costmap": {
+        "/navigation/display/global_costmap": {
           "visible": false,
           "colorMode": "costmap",
           "alpha": 0.12
@@ -271,7 +271,7 @@
           "flatColor": "#36e5ffff",
           "decayTime": 0
         },
-        "/global_costmap/costmap": {
+        "/navigation/display/global_costmap": {
           "visible": true,
           "colorMode": "costmap",
           "alpha": 0.12

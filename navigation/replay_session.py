@@ -19,6 +19,7 @@ def main(rate):
     source = Path(cache).resolve()
     if source.parent != Path('/cache') or not (source/'metadata.yaml').is_file():
         raise SystemExit('回放地图缓存无效')
+    subprocess.run(['/usr/bin/python3', '-u', '/repo/navigation/warm_runtime_map.py', str(source)], check=True)
     destination=Path('/runtime/navigation_map')
     if destination.exists(): destination.rmdir()
     destination.symlink_to(source, target_is_directory=True)

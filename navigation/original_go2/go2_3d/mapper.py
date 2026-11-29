@@ -38,6 +38,7 @@ from mapping_rebuild import MappingObservation
 from relocalization import Relocalizer, RecoveryConfig
 from localization_recovery import RecoveryWorker, RecoveryJob
 from localization_target import LocalizationTarget, bounded_cloud
+from runtime_map_cache import pcd_xyz, load_localization_assets
 
 INITIAL_POSE_WAIT_SECONDS = 10.0
 NAVIGATION_TF_PERIOD = 0.02
@@ -85,7 +86,7 @@ class Mapper(Node):
                         localization_min_fitness=0.20, localization_max_rmse=0.25,
                         stationary_translation_limit=0.35, stationary_rotation_limit_degrees=12.0,
                         localization_hold_timeout=5.0, localization_hold_distance=1.5,
-                        localization_hold_rotation_degrees=120.0, localization_odom_timeout=0.3,
+                        localization_hold_rotation_degrees=120.0, localization_odom_timeout=0.6,
                         correction_alpha=0.25,auto_initialize=True,initial_from_map_start=True,
                         initial_x=0.0,initial_y=0.0,initial_z=0.0,initial_yaw_degrees=0.0)
         defaults.update(loop_closure_enabled=True, mapping_backend='lidar', map_frame='map')
@@ -203,15 +204,26 @@ class Mapper(Node):
             self.terrain = load_terrain(directory, self.map_metadata)
             if self.p['auto_initialize'] and self.p['initial_from_map_start']:
                 self.saved_start_pose = start_pose_from_metadata(self.map_metadata)
-            self._points = np.asarray(o3d.io.read_point_cloud(str(directory/'map.pcd')).points).copy()
+            self._points = pcd_xyz(directory/'map.pcd')
             if len(self.points) < 100:
                 raise ValueError('Missing/empty 3D map.pcd; localization cannot start')
-            self.localization_points = np.asarray(cloud(self.points,self.p['localization_voxel_size']).points).copy()
+            try:
+                spatial_index = load_localization_assets(
+                    directory, self.p['localization_voxel_size'], o3d.__version__)
+                self.localization_points = spatial_index.points
+                self.get_logger().info(
+                    f'Loaded prepared localization mmap/index: {len(self.localization_points):,} points')
+            except FileNotFoundError:
+                # Standalone legacy launches remain compatible. The common
+                # navigation/replay launchers prepare this derivative once.
+                spatial_index = None
+                self.get_logger().warning('No prepared localization cache; preparing legacy in-memory target')
+                self.localization_points = np.asarray(cloud(self.points,self.p['localization_voxel_size']).points).copy()
             self.localization_target = LocalizationTarget(
                 self.localization_points, radius=self.p['localization_submap_radius'],
                 coarse_voxel=self.p['localization_coarse_voxel'],
                 fine_voxel=self.p['localization_voxel_size'],
-                fine_limit=self.p['localization_max_target_points'])
+                fine_limit=self.p['localization_max_target_points'], spatial_index=spatial_index)
             if self.saved_start_pose is not None:
                 # Build the first immutable target before subscribing to live
                 # scans, so cold-start normal estimation does not age a scan.
@@ -1074,6 +1086,10 @@ class Mapper(Node):
         # retained complete cloud to late subscribers without rebuilding and
         # retransmitting it every two seconds alongside real-time GICP.
         if self.p['mode'] == 'localization' and self.static_map_published:
+            return
+        # Prepared display assets no longer need this hundred-megabyte DDS
+        # cloud. Serialize the full diagnostic map only when someone asks.
+        if self.p['mode'] == 'localization' and not self.map_pub.get_subscription_count():
             return
         with self.lock:
             points = self.points

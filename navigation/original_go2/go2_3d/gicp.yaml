@@ -22,11 +22,15 @@ go2_gicp:
     registration_period: 0.5
     validity_timeout: 1.0
     # Bounded dead reckoning from the last accepted scan. Never renewed by
-    # bad/empty scans; require cloud <=1s and real odometry <=0.3s throughout.
+    # bad/empty scans; require cloud <=1s and real odometry <=0.6s throughout.
     localization_hold_timeout: 5.0
     localization_hold_distance: 1.5
     localization_hold_rotation_degrees: 120.0
-    localization_odom_timeout: 0.3
+    # Measured ARM scheduling/transport jitter reaches 0.31-0.40s. A bounded
+    # 0.6s source-stamp deadline avoids cancelling a good route every packet
+    # gap, while stopped odometry still invalidates localization. Never renew
+    # the measurement stamp, accepted GICP time or travelled-distance budget.
+    localization_odom_timeout: 0.6
     # Independent recovery after previously accepted localization is lost.
     # Does not weaken normal GICP or extend the dead-reckoning limits above.
     auto_relocalization: true
@@ -48,7 +52,7 @@ go2_gicp:
     localization_submap_radius: 15.0
     localization_registration_period: 0.4
     # A slow accepted match retains its ORIGINAL source time. Live sensor
-    # input still must be <=1s and native odometry <=0.3s; never restamp it.
+    # input still must be <=1s and native odometry <=0.6s; never restamp it.
     localization_result_timeout: 2.0
     localization_coarse_voxel: 0.30
     localization_max_source_points: 3000

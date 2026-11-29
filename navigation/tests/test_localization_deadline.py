@@ -380,8 +380,13 @@ class LocalizationDeadline(unittest.TestCase):
         self.assertEqual(self.align_calls[0]['max_rmse'], .2)
         self.assertTrue(n.seeded)
 
-    def test_localization_map_serializes_once_even_before_first_subscriber(self):
+    def test_localization_map_serializes_once_on_first_subscriber(self):
         n = self.node
+        n.publish_map()
+        self.assertFalse(n.static_map_published)
+        self.serialize.assert_not_called()
+        n.map_pub.publish.assert_not_called()
+        n.map_pub.get_subscription_count.return_value = 1
         n.publish_map()
         self.assertTrue(n.static_map_published)
         self.serialize.assert_called_once()
@@ -410,6 +415,7 @@ class LocalizationDeadline(unittest.TestCase):
 
     def test_initial_publication_invalidated_during_serialization_retries(self):
         n = self.node
+        n.map_pub.get_subscription_count.return_value = 1
         self.serialize_hook = lambda: setattr(n, 'generation', n.generation + 1)
         n.publish_map()
         n.map_pub.publish.assert_not_called()

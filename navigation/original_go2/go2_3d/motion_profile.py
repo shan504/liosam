@@ -30,7 +30,7 @@ def configure_navigation(nav):
     # DWB's short-horizon scoring can stall when the next waypoint is behind
     # the body. The official shim aligns with the NEW PATH before handing
     # control back to the same DWB tracker and real footprint collision check.
-    follow.update(plugin='nav2_rotation_shim_controller::RotationShimController',
+    follow.update(plugin='go2_navigation::StampedRotationShimController',
                   primary_controller='dwb_core::DWBLocalPlanner',
                   angular_dist_threshold=PATH_HEADING_THRESHOLD,
                   angular_disengage_threshold=PATH_HEADING_RELEASE,

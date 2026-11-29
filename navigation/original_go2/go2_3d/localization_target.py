@@ -95,23 +95,32 @@ class LocalizationTarget:
     """Index once; reuse bounded target geometry until the robot moves enough."""
     def __init__(self, points, radius=25.0, recenter_distance=2.0,
                  coarse_voxel=0.30, coarse_limit=8000,
-                 fine_voxel=0.15, fine_limit=20000):
+                 fine_voxel=0.15, fine_limit=20000, spatial_index=None):
         for name, value in (('radius', radius), ('recenter_distance', recenter_distance)):
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f'localization {name} must be finite and positive')
         _budget(coarse_voxel, coarse_limit)
         _budget(fine_voxel, fine_limit)
-        coordinates = _coordinates(points)
+        # Prepared arrays were validated before their immutable manifest was
+        # committed. Reuse their mmap/index without rescanning/copying the map.
+        if spatial_index is not None and points is not spatial_index.points:
+            raise ValueError('localization index must own the supplied points')
+        coordinates = _coordinates(points) if spatial_index is None else spatial_index.points
         if len(coordinates) < 100:
             raise ValueError('localization map needs at least 100 points')
         self.radius, self.recenter_distance = float(radius), float(recenter_distance)
         self.coarse_voxel, self.coarse_limit = float(coarse_voxel), int(coarse_limit)
         self.fine_voxel, self.fine_limit = float(fine_voxel), int(fine_limit)
-        # Keep the owner alive: legacy KDTreeFlann can reference cloud storage.
-        self._map = _cloud(coordinates)
-        self._points = np.asarray(self._map.points)
-        self._points.setflags(write=False)
-        self._index = o3d.geometry.KDTreeFlann(self._map)
+        self._spatial_index = spatial_index
+        if spatial_index is None:
+            # Keep the owner alive: legacy KDTreeFlann references cloud storage.
+            self._map = _cloud(coordinates)
+            self._points = np.asarray(self._map.points)
+            self._points.setflags(write=False)
+            self._index = o3d.geometry.KDTreeFlann(self._map)
+        else:
+            self._map, self._index = None, None
+            self._points = spatial_index.points
         self._cached = None
         self._cached_support = None
         self.cache_hits = self.cache_misses = 0
@@ -134,7 +143,10 @@ class LocalizationTarget:
         # Query extra support once so every cache hit still contains the full
         # requested radius around its current pose, including at the boundary.
         support = self.radius + self.recenter_distance
-        _, indices, _ = self._index.search_radius_vector_3d(center, support)
+        if self._spatial_index is None:
+            _, indices, _ = self._index.search_radius_vector_3d(center, support)
+        else:
+            indices = self._spatial_index.radius_indices(center, support)
         nearby = self._points[np.sort(np.asarray(indices, dtype=np.int64))]
         coarse = (bounded_cloud(nearby, self.coarse_voxel, self.coarse_limit)
                   if need_coarse else None)

@@ -100,7 +100,9 @@ class MotionCorridorGuard:
         if pose is None or not np.isfinite(pose).all() or len(pose) != 3:
             self.reason = 'corridor_pose_unavailable'
             return False
-        if not math.isfinite(pose_age) or not -.1 <= pose_age <= .5:
+        # Same bounded source-TF deadline as localization_odom_timeout. This
+        # does not renew the pose or bypass the footprint/sweep checks below.
+        if not math.isfinite(pose_age) or not -.1 <= pose_age <= .6:
             self.reason = 'corridor_pose_stale'
             return False
         x, y, yaw = pose

@@ -91,7 +91,7 @@ class OriginalNavigationIntegration(unittest.TestCase):
                 self.assertIn('denoise_layer', params['plugins'])
                 self.assertEqual('static_layer' in params['plugins'], key == 'global_costmap')
             follow = config['controller_server']['ros__parameters']['FollowPath']
-            self.assertEqual(follow['plugin'], 'nav2_rotation_shim_controller::RotationShimController')
+            self.assertEqual(follow['plugin'], 'go2_navigation::StampedRotationShimController')
             self.assertEqual(follow['primary_controller'], 'dwb_core::DWBLocalPlanner')
             self.assertIn('ObstacleFootprint', follow['critics'])
             # Test the generated runtime file, not the unused legacy YAML.

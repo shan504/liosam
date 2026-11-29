@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import yaml
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +14,31 @@ from test_surveyed_corridor_map import make_recording,save_recording,digest_tree
 
 
 class ConversionCheckpointTests(unittest.TestCase):
+    def test_localization_tuning_preserves_map_cache_but_voxel_change_invalidates(self):
+        original_read = Path.read_text
+        dense_path = maps.GO2 / 'gicp_dense.yaml'
+        dense = yaml.safe_load(original_read(dense_path))
+        def changed_config(path, *args, **kwargs):
+            if path == dense_path:
+                return yaml.safe_dump(dense)
+            return original_read(path, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'read_text', changed_config):
+            for name in ('orchard', 'warehouse'):
+                version = Path(tmp) / name
+                version.mkdir()
+                (version / 'map.pcd').write_text(name)
+                for geometry_only in (False, True):
+                    with self.subTest(name=name, geometry_only=geometry_only):
+                        params = dense['go2_gicp']['ros__parameters']
+                        before = maps.cache_key(version, ['map.pcd'], geometry_only=geometry_only)
+                        params['localization_odom_timeout'] = 0.6
+                        params['localization_max_source_points'] = 2345
+                        self.assertEqual(before, maps.cache_key(version, ['map.pcd'], geometry_only=geometry_only))
+                        voxel = params['map_voxel_size']
+                        params['map_voxel_size'] = voxel * 2
+                        self.assertNotEqual(before, maps.cache_key(version, ['map.pcd'], geometry_only=geometry_only))
+                        params['map_voxel_size'] = voxel
+
     def test_late_failure_reuses_conversion_two_map_frames_and_final_hit_is_fast(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

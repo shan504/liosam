@@ -22,6 +22,7 @@ from geometry import pose_matrix, transform_points
 NOETIC = NAVIGATION.parent / 'noetic'
 sys.path.insert(0, str(NOETIC))
 from surveyed_corridor import index_from_document, read_document, rigid_matrix
+from costmap_preview import SnapshotRelay, GLOBAL_TOPIC, SOURCE_TOPIC
 
 MAP_TOPIC = '/navigation/display/map_obstacles'
 SCAN_TOPIC = '/navigation/display/scan_obstacles'
@@ -100,26 +101,31 @@ def xyz_blocks(message, block_size=65536):
             yield np.column_stack([chunk[name] for name in ('x', 'y', 'z')])
 
 
+def static_display_mask(block, model, terrain=None, corridor=None):
+    """One shared classifier for cached previews and legacy full-map display."""
+    finite = np.isfinite(block).all(axis=1)
+    result = np.zeros(len(block), dtype=bool)
+    if terrain is None:
+        result[finite] = obstacle_mask(heights(block[finite], model))
+    else:
+        relative, supported = terrain.evaluate(block[finite])
+        # Unsupported terrain is never hidden as if it were known ground.
+        # Keep genuine obstacles at every height, plus low/drop returns.
+        result[finite] = ~supported | obstacle_mask(relative) | (relative <= -.10)
+    if corridor is not None:
+        # Only static presentation omits surveyed road returns. Full map
+        # geometry and live sensing keep their points.
+        result[finite] &= ~corridor.contains(block[finite])
+    return result
+
+
 def display_points(message, model, block_size=65536, terrain=None, corridor=None):
     """Select only display obstacles in map coordinates at all retained heights."""
     if message.header.frame_id.lstrip('/') != 'map':
         raise ValueError('Display input must already be registered in map; refusing to relabel coordinates')
 
     def selected(block):
-        finite = np.isfinite(block).all(axis=1)
-        result = np.zeros(len(block), dtype=bool)
-        if terrain is None:
-            result[finite] = obstacle_mask(heights(block[finite], model))
-        else:
-            relative, supported = terrain.evaluate(block[finite])
-            # Unsupported terrain is never hidden as if it were known ground.
-            # Keep genuine obstacles at every height, plus low/drop returns.
-            result[finite] = ~supported | obstacle_mask(relative) | (relative <= -.10)
-        if corridor is not None:
-            # Only the static navigation presentation omits surveyed road
-            # returns. Full map geometry and live sensing keep their points.
-            result[finite] &= ~corridor.contains(block[finite])
-        return result
+        return static_display_mask(block, model, terrain, corridor)
 
     # Two bounded passes allocate exactly one final XYZ array, rather than a
     # full source XYZ array, full-map mask and multiple retained-cloud copies.
@@ -150,9 +156,11 @@ def main():
     from rclpy.time import Time
     from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
     from sensor_msgs.msg import PointCloud2
-    from std_msgs.msg import Bool
+    from nav_msgs.msg import OccupancyGrid
+    from std_msgs.msg import Bool, Header
     from tf2_ros import Buffer, TransformListener, TransformException
     from ros_cloud import xyz_message
+    from display_cache import load_display_assets
 
     class DisplayCloud(Node):
         def __init__(self):
@@ -161,12 +169,22 @@ def main():
             directory = Path(self.get_parameter('map_directory').value)
             metadata = yaml.safe_load((directory / 'metadata.yaml').read_text())
             self.model = ground_model(metadata)
-            self.terrain = load_terrain(directory, metadata)
-            self.corridor = load_display_corridor(directory, metadata)
+            # Prepared directly from the selected PCD, without transferring a
+            # hundred-megabyte /map_cloud through DDS and filtering it twice
+            # inside this single-threaded live-scan callback executor.
+            try:
+                self.preview = load_display_assets(directory)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.preview = None
+                self.get_logger().warning(f'导航显示缓存不可用，使用旧版完整地图输入：{error}')
+            self.terrain = load_terrain(directory, metadata) if self.preview is None else None
+            self.corridor = load_display_corridor(directory, metadata) if self.preview is None else None
             retained = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                                   durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.map_output = self.create_publisher(PointCloud2, MAP_TOPIC, retained)
             self.scan_output = self.create_publisher(PointCloud2, SCAN_TOPIC, qos_profile_sensor_data)
+            self.grid_output = self.create_publisher(OccupancyGrid, GLOBAL_TOPIC, retained)
+            self.grid_relay = SnapshotRelay(self.grid_output.publish)
             self.pending_map = self.pending_scan = None
             self.map_published = False
             self.last_scan_stamp = -1
@@ -175,11 +193,14 @@ def main():
             self.last_clock_ns = None
             self.buffer = Buffer()
             self.listener = TransformListener(self.buffer, self)
-            self.create_subscription(PointCloud2, '/map_cloud', self.receive_map, retained)
+            if self.preview is None:
+                self.create_subscription(PointCloud2, '/map_cloud', self.receive_map, retained)
             self.create_subscription(PointCloud2, OBSTACLE_TOPIC, self.receive_scan, qos_profile_sensor_data)
             self.create_subscription(Bool, '/localization/valid', self.receive_valid, 1)
+            self.create_subscription(OccupancyGrid, SOURCE_TOPIC,
+                                     lambda message: self.grid_relay.offer(message, time.monotonic()), retained)
             self.create_timer(.2, self.process)
-            if self.terrain is None:
+            if self.preview is None and self.terrain is None:
                 self.get_logger().warning('旧地图缓存没有局部地形模型，显示仍使用保存的地面平面；请重新准备导航地图以支持起伏路面。')
             self.get_logger().info('导航显示：静态地图按保存的地形和通行区显示；实时扫描使用 Nav2 同源地面分类的全高度显示点云，按源时间戳变换。')
 
@@ -229,6 +250,7 @@ def main():
             self.scan_header = header
 
         def process(self):
+            self.grid_relay.tick(time.monotonic())
             now_ns = self.get_clock().now().nanoseconds
             if self.last_clock_ns is not None and now_ns < self.last_clock_ns:
                 # A replay restart must not retain points from the previous lap.
@@ -237,6 +259,15 @@ def main():
                 self.valid, self.valid_received = False, None
                 self.clear_scan()
             self.last_clock_ns = now_ns
+            if self.preview is not None and not self.map_published:
+                header = Header()
+                header.frame_id = 'map'
+                header.stamp = self.get_clock().now().to_msg()
+                count = len(self.preview)
+                self.map_output.publish(xyz_message(header, self.preview))
+                self.preview = None
+                self.map_published = True
+                self.get_logger().info(f'已发布缓存三维显示图：{count:,} 点，10cm 显示体素、全范围全高度；定位原始点云保持不变。')
             if self.pending_map is not None and not self.map_published:
                 message, self.pending_map = self.pending_map, None
                 try:

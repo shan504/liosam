@@ -43,7 +43,12 @@ def main(mode='mapping'):
         params.pop('robot_radius',None)
         params['footprint'] = '[[-0.40,-0.22],[-0.40,0.22],[0.40,0.22],[0.40,-0.22]]'
         params['robot_base_frame'] = 'base_footprint'
-        params['global_frame'] = 'map' if key == 'global_costmap' else 'odom'
+        # Both 2D costmaps share the map XY plane used by base_footprint and
+        # the surveyed-road mask. Humble KeepoutFilter transforms cell centers
+        # at Z=0: using odom here shifts the hard boundary when map<-odom has
+        # roll/pitch and height, even if the body is on the recorded road.
+        # Keep the local window rolling and live obstacle checks unchanged.
+        params['global_frame'] = 'map'
         params['transform_tolerance'] = 0.6
         params['resolution'] = policy['grid_resolution']
         params['footprint_padding'] = 0.01
