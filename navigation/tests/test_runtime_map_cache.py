@@ -1,6 +1,7 @@
 """Numerical cache/geometry checks; no ROS hardware or Open3D timing claims."""
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -39,6 +40,35 @@ def canonical(points):
 
 
 class RuntimeMapCacheTests(unittest.TestCase):
+    def test_boundary_revision_hardlink_reuses_exact_assets_without_point_read(self):
+        points = np.random.default_rng(181).uniform(-15.,15.,(3000,3))
+        with tempfile.TemporaryDirectory() as folder:
+            before = Path(folder)/'boundary_first'
+            after = Path(folder)/'boundary_second'
+            before.mkdir();after.mkdir()
+            write_pcd(before/'map.pcd',points)
+            cache.prepare_localization_assets(before,.2,'test',voxel_centroids,progress=lambda _:None)
+            signature = cache.map_signature(before/'map.pcd')
+            os.link(before/'map.pcd',after/'map.pcd')
+            self.assertEqual(cache.map_signature(after/'map.pcd'),signature)
+            # Creating the new boundary's hardlink must not invalidate the
+            # previously valid map either. No decode/voxel work is necessary.
+            cache.load_localization_assets(before,.2,'test')
+            with mock.patch.object(cache,'pcd_xyz',side_effect=AssertionError('reread full PCD')):
+                reused = cache.prepare_localization_assets(after,.2,'test',
+                    lambda *_:self.fail('revoxelized boundary-only revision'),progress=lambda _:None)
+            first_array = next((before/'runtime_assets').glob('localization-*/points.npy'))
+            second_array = next((after/'runtime_assets').glob('localization-*/points.npy'))
+            self.assertEqual(first_array.stat().st_ino,second_array.stat().st_ino)
+            self.assertGreater(len(reused.points),100)
+            cache.load_localization_assets(before,.2,'test')
+            # A replacement PCD (even equal bytes) needs its own verification;
+            # no filename-based reuse is permitted across different geometry.
+            replacement = after/'replacement.pcd'
+            write_pcd(replacement,points)
+            os.replace(replacement,after/'map.pcd')
+            with self.assertRaises(FileNotFoundError):
+                cache.load_localization_assets(after,.2,'test')
     def test_two_map_frames_exact_geometry_repeat_load_and_no_source_write(self):
         rng = np.random.default_rng(80)
         points = rng.uniform([-18.,-9.,-.3],[18.,9.,3.],(14000,3))

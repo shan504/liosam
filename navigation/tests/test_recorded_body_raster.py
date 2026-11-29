@@ -68,7 +68,7 @@ class RecordedBodyRasterTests(unittest.TestCase):
             result = set(map(tuple, recorded_footprint_cells(vertices, .05, origin)))
             self.assertEqual(result, interior | nav2_edges(vertices, .05, origin))
 
-    def test_two_named_map_exports_keep_recorded_edges_clear_without_dilation(self):
+    def test_two_named_map_exports_keep_recorded_edges_clear_with_bounded_clearance(self):
         with tempfile.TemporaryDirectory() as tmp:
             for name, center, yaw in [('raster_positive', [1.09, 1.02], 0.),
                                       ('raster_negative_turn', [-1.09, -.77], .73)]:
@@ -100,7 +100,12 @@ class RecordedBodyRasterTests(unittest.TestCase):
                     grid = read_pgm(directory/'nav.pgm')
                     try:
                         allowed = set(map(tuple, np.column_stack(np.nonzero(mask[::-1] < 100))[:, ::-1]+lower))
-                        self.assertEqual(allowed, body)
+                        self.assertTrue(body < allowed)
+                        # Body recording stays exact; only the exported
+                        # permission gains the explicitly authorized 15cm.
+                        for extra in allowed-body:
+                            distance = np.linalg.norm(cells-np.asarray(extra),axis=1).min()*.05
+                            self.assertLessEqual(distance,.15+1e-9)
                         for x, y in nav2_edges(vertices, .05, lower*.05):
                             self.assertLess(mask[int(height)-1-y, x], 100)
                             self.assertEqual(grid[int(height)-1-y, x], 254)

@@ -6,6 +6,7 @@ road cell. Live obstacle layers remain independent of this static permission.
 import hashlib
 import math
 from pathlib import Path
+import sys
 
 import numpy as np
 import yaml
@@ -14,6 +15,9 @@ from grid_io import create_pgm, read_pgm, cell_chunks, write_observed_free
 MASK_TOPIC = '/navigation/corridor_mask'
 INFO_TOPIC = '/navigation/corridor_filter_info'
 PADDED_FOOTPRINT = np.array([[-.41, -.23], [-.41, .23], [.41, .23], [.41, -.23]])
+# Operator-authorized tolerance around the recorded body's swept support.
+# This is static map permission, never an exemption from live obstacles.
+BODY_CLEARANCE_M = .15
 
 
 def validate_filter_info(message):
@@ -159,7 +163,7 @@ def _hash(path):
 
 
 def export_boundary(directory, allowed_cells, *, body_cells=()):
-    """Restrict the real static nav grid, after denoising, and write its mask."""
+    """Write common static permission with clearance at recorded body caps."""
     directory = Path(directory)
     nav = yaml.safe_load((directory/'nav.yaml').read_text())
     resolution = float(nav['resolution'])
@@ -168,8 +172,24 @@ def export_boundary(directory, allowed_cells, *, body_cells=()):
     lower = np.rint(np.asarray(nav['origin'][:2])/resolution).astype(np.int64)
     if not np.allclose(lower*resolution,nav['origin'][:2],atol=1e-8):
         raise ValueError('Corridor map origin is not on its canonical cell lattice')
-    source = read_pgm(directory/nav['image'],mode='r+')
-    height,width = source.shape
+    old_grid = read_pgm(directory/nav['image'])
+    height,width = old_grid.shape
+    old_grid._mmap.close()
+    upper = lower + [width-1,height-1]
+    radius = int(math.ceil(BODY_CLEARANCE_M/resolution - 1e-10))
+    offsets = [(x,y) for x in range(-radius,radius+1)
+               for y in range(-radius,radius+1) if x*x+y*y <= radius*radius]
+    # Preserve all existing bounds, extending only if a body's authorized
+    # margin reaches an edge. Clipping would recreate the same start-cap trap.
+    for cells in cell_chunks(body_cells):
+        lower = np.minimum(lower,cells.min(axis=0)-radius)
+        upper = np.maximum(upper,cells.max(axis=0)+radius)
+    width,height = map(int,upper-lower+1)
+    nav['origin'] = [float(lower[0]*resolution),float(lower[1]*resolution),0.]
+    # The previous implementation already overwrote every final static pixel
+    # from permission. Recreate it directly; no old obstacle pixel may survive
+    # inside the operator-confirmed set. This runs in the private cache stage.
+    source = create_pgm(directory/nav['image'],width,height,fill=0)
     mask = create_pgm(directory/'corridor_keepout.pgm',width,height,fill=100)
     count = 0
     try:
@@ -178,14 +198,15 @@ def export_boundary(directory, allowed_cells, *, body_cells=()):
             if ((x < 0)|(y < 0)|(x >= width)|(y >= height)).any():
                 raise ValueError('Recorded corridor extends outside its prepared map grid')
             mask[y,x] = 0
-        # Body footprint additions have already been witnessed by actual poses;
-        # unlike arbitrary nearby free bubbles, they have explicit provenance.
+        # Add a bounded margin only along the recorded body trajectory. A
+        # current live pose never creates a moving free bubble. This prevents
+        # a few cm of placement/localization/grid-phase variation from putting
+        # the physical footprint outside a cap that was exactly body-sized.
         for cells in cell_chunks(body_cells):
-            x,y = cells[:,0]-lower[0],height-1-(cells[:,1]-lower[1])
-            if ((x < 0)|(y < 0)|(x >= width)|(y >= height)).any():
-                raise ValueError('Recorded body endcap extends outside its prepared map grid')
-            mask[y,x] = 0
-            source[y,x] = 254
+            for dx,dy in offsets:
+                x = cells[:,0]+dx-lower[0]
+                y = height-1-(cells[:,1]+dy-lower[1])
+                mask[y,x] = 0
         for y in range(0,height,max(1,65536//width)):
             rows = slice(y,min(height,y+max(1,65536//width)))
             blocked = mask[rows] == 100
@@ -201,12 +222,17 @@ def export_boundary(directory, allowed_cells, *, body_cells=()):
         write_observed_free(source,directory/'observed_free.npz',lower)
     finally:
         source._mmap.close(); mask._mmap.close()
+    (directory/'nav.yaml').write_text(yaml.safe_dump(nav))
     descriptor = dict(nav,image='corridor_keepout.pgm',mode='raw')
     (directory/'corridor_keepout.yaml').write_text(yaml.safe_dump(descriptor))
-    return dict(version=3,mode='surveyed_corridor_only',frame_id='map',
+    print(f'通行带边界：已记录机身覆盖区向四周放宽 {BODY_CLEARANCE_M*100:g}cm'
+          f'（{radius} 格）；静态地图和禁行掩码同步更新，可通行 {count:,} 格。',
+          file=sys.stderr,flush=True)
+    return dict(version=4,mode='surveyed_corridor_only',frame_id='map',
                 mask_yaml='corridor_keepout.yaml',mask_image='corridor_keepout.pgm',
                 mask_sha256=_hash(directory/'corridor_keepout.pgm'),allowed_cells=count,
                 recorded_body_cells=len(body_cells),interior_policy='all_confirmed_cells_free',
+                body_clearance_m=BODY_CLEARANCE_M,body_clearance_cells=radius,
                 body_evidence='recorded_optimized_body_footprint_with_scan_continuity',
                 mask_topic=MASK_TOPIC,filter_info_topic=INFO_TOPIC)
 
@@ -214,8 +240,9 @@ def export_boundary(directory, allowed_cells, *, body_cells=()):
 def validate_boundary(directory, metadata):
     directory = Path(directory)
     descriptor = metadata.get('corridor_boundary')
-    if (not isinstance(descriptor,dict) or descriptor.get('version') != 3 or
+    if (not isinstance(descriptor,dict) or descriptor.get('version') != 4 or
             descriptor.get('mode') != 'surveyed_corridor_only' or
+            descriptor.get('body_clearance_m') != BODY_CLEARANCE_M or
             descriptor.get('interior_policy') != 'all_confirmed_cells_free' or
             descriptor.get('mask_yaml') != 'corridor_keepout.yaml' or
             descriptor.get('mask_image') != 'corridor_keepout.pgm' or
@@ -225,6 +252,8 @@ def validate_boundary(directory, metadata):
     if _hash(path) != descriptor.get('mask_sha256'):
         raise ValueError('通行带导航 mask 校验失败')
     nav = yaml.safe_load((directory/'nav.yaml').read_text())
+    if descriptor.get('body_clearance_cells') != int(math.ceil(BODY_CLEARANCE_M/float(nav['resolution'])-1e-10)):
+        raise ValueError('通行带机身余量与当前栅格分辨率不一致')
     config = yaml.safe_load((directory/'corridor_keepout.yaml').read_text())
     if config != dict(nav,image='corridor_keepout.pgm',mode='raw'):
         raise ValueError('通行带 mask 与导航栅格坐标不一致')

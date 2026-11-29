@@ -21,8 +21,11 @@ TILE_SIZE = 5.0
 
 def map_signature(path):
     stat = Path(path).stat()
+    # A new boundary-cache directory hardlinks the unchanged prepared PCD.
+    # Link-count changes update ctime but do not change geometry. Writes update
+    # mtime; replacements change the inode, so both still invalidate assets.
     return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns,
-                ctime_ns=stat.st_ctime_ns, device=stat.st_dev, inode=stat.st_ino)
+                device=stat.st_dev, inode=stat.st_ino)
 
 
 def pcd_xyz(path):
@@ -144,6 +147,34 @@ def load_localization_assets(directory, voxel, backend):
     return SpatialTileIndex(arrays['points'],arrays['keys'],arrays['offsets'])
 
 
+def _reuse_localization_assets(directory, asset, identity, progress):
+    """Reuse exact immutable arrays when only a sibling's road boundary changed."""
+    for candidate in directory.parent.glob('*/runtime_assets/'+asset.name):
+        if candidate == asset:
+            continue
+        try:
+            manifest = json.loads((candidate/'manifest.json').read_text())
+            if manifest.get('identity') != identity:
+                continue
+            # Never trust a directory name alone: verify every source array.
+            for name in ('points','keys','offsets'):
+                _checked_array(candidate/(name+'.npy'),manifest['arrays'][name])
+            with tempfile.TemporaryDirectory(dir=asset.parent,prefix='.reuse-') as temporary:
+                stage = Path(temporary)/'ready'
+                stage.mkdir()
+                for name in ('points.npy','keys.npy','offsets.npy','manifest.json'):
+                    os.link(candidate/name,stage/name)
+                for name in ('points','keys','offsets'):
+                    _checked_array(stage/(name+'.npy'),manifest['arrays'][name])
+                os.replace(stage,asset)
+            progress('地图点云与定位设置未变，复用已有定位数组和空间索引')
+            return True
+        except (OSError,ValueError,KeyError,TypeError):
+            # Missing/invalid other caches cannot prevent a fresh preparation.
+            continue
+    return False
+
+
 def prepare_localization_assets(directory, voxel, backend, voxelize, *, progress=print):
     """Cache the exact existing voxelizer output; caller owns preparation lock."""
     directory = Path(directory)
@@ -161,6 +192,8 @@ def prepare_localization_assets(directory, voxel, backend, voxelize, *, progress
         damaged = asset.with_name(asset.name+'.invalid-'+str(time.time_ns()))
         os.replace(asset,damaged)
         progress('定位运行缓存损坏，已隔离并重新生成：'+str(damaged))
+    if _reuse_localization_assets(directory,asset,identity,progress):
+        return load_localization_assets(directory,voxel,backend)
     started = time.monotonic()
     source = pcd_xyz(directory/'map.pcd')
     if len(source) < 100 or not np.isfinite(source).all():
