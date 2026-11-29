@@ -47,12 +47,12 @@ controller_server:
       closed_loop: false
       trajectory_generator_name: dwb_plugins::StandardTrajectoryGenerator
       min_vel_x: 0.0
-      max_vel_x: 0.30
+      max_vel_x: 0.40
       min_vel_y: 0.0
       max_vel_y: 0.0
       max_vel_theta: 0.30
       min_speed_xy: 0.0
-      max_speed_xy: 0.30
+      max_speed_xy: 0.40
       min_speed_theta: 0.0
       acc_lim_x: 0.40
       acc_lim_y: 0.0
@@ -182,7 +182,7 @@ velocity_smoother:
     smoothing_frequency: 20.0
     feedback: OPEN_LOOP
     scale_velocities: false
-    max_velocity: [0.30, 0.0, 0.50]
+    max_velocity: [0.40, 0.0, 0.50]
     min_velocity: [0.0, 0.0, -0.50]
     max_accel: [0.40, 0.0, 0.60]
     max_decel: [-0.40, 0.0, -0.60]

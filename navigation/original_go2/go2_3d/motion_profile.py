@@ -1,7 +1,7 @@
 """Shared navigation limits and the dedicated path-alignment turn rate."""
 import math
 
-LINEAR_SPEED = 0.30
+LINEAR_SPEED = 0.40
 TRACKING_YAW_SPEED = 1.20
 # Wider turning trial requested after weak yaw response in the field.
 # DWB/shim must validate the stronger turn before it reaches the bridge.
@@ -51,16 +51,16 @@ def configure_navigation(nav):
         required_movement_radius=0.10, required_movement_angle=PROGRESS_ANGLE,
         movement_time_allowance=10.0)
     # StandardTrajectoryGenerator samples across sim_time, rather than one
-    # controller tick. From rest, 0.4 * 1.2 reaches the verified 0.30m/s.
-    # Two X samples retain 0 for turns and 0.30 for forward trajectories.
-    # Keep min_vel_x at zero: raising it to 0.30 would forbid in-place turns.
+    # controller tick. From rest, 0.4 * 1.2 reaches the requested 0.40m/s.
+    # Two X samples retain 0 for turns and 0.40 for forward trajectories.
+    # Keep min_vel_x at zero: raising it would forbid in-place turns.
     # All candidates still pass DWB's real footprint collision checks.
     # Do not clamp a planned slow command upward in the actuator bridge.
     follow.update(min_vel_x=0.0, max_vel_x=LINEAR_SPEED,
                   min_vel_y=0.0, max_vel_y=0.0, max_vel_theta=TRACKING_YAW_SPEED,
                   # Humble tests these two minima together. Exclude almost
                   # stationary pure turns (including floating-point near-zero
-                  # samples), while allowing X=0 turns and straight X=0.30.
+                  # samples), while allowing X=0 turns and straight X=0.40.
                   # This does not impose a minimum at the actuator/stop path.
                   min_speed_xy=0.01, max_speed_xy=LINEAR_SPEED,
                   min_speed_theta=0.10, vx_samples=FORWARD_SAMPLES, vy_samples=1,
@@ -89,7 +89,8 @@ def configure_navigation(nav):
     # Position-only waypoints do not need that terminal rotation stage.
     follow['critics'] = [name for name in follow['critics'] if name != 'RotateToGoal']
     smoother = nav['velocity_smoother']['ros__parameters']
-    smoother.update(max_velocity=[LINEAR_SPEED, 0.0, YAW_SPEED],
+    smoother.update(smoothing_frequency=20.0, feedback='OPEN_LOOP',
+                    max_velocity=[LINEAR_SPEED, 0.0, YAW_SPEED],
                     min_velocity=[0.0, 0.0, -YAW_SPEED],
                     max_accel=[LINEAR_ACCELERATION, LINEAR_ACCELERATION, YAW_ACCELERATION],
                     max_decel=[-LINEAR_ACCELERATION, -LINEAR_ACCELERATION, -YAW_ACCELERATION])

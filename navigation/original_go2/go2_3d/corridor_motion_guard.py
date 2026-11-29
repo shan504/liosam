@@ -158,18 +158,28 @@ class MotionCorridorGuard:
         if not math.isfinite(pose_age) or not -.1 <= pose_age <= .6:
             return self._reject('corridor_pose_stale', pose, command, pose_age)
         x, y, yaw = pose
-        if not self.grid.footprint_allowed(x, y, yaw, self.footprint):
-            return self._reject('corridor_current_footprint_outside', pose, command, pose_age,
-                                sample_pose=pose, sample_time=0., footprint=self.footprint)
+        # Most road-centre commands have ample surveyed clearance. A box
+        # enclosing all body rotations/translations AND the existing sampled
+        # envelopes proves those exact checks would pass, in one small slice.
+        # No acceptance cache: new poses, commands and masks are checked again.
+        # A failed box proof falls back to the unchanged exact sweep below.
         vx, vy, wz = command
-        # Bound motion of EVERY footprint vertex between samples. Expand each
-        # sampled polygon by the maximum half-step vertex travel, covering the
-        # intervals too (including shallow corner grazing during a pure turn).
         travel_rate = math.hypot(vx, vy) + abs(wz) * self.radius
         steps = max(1, int(math.ceil(travel_rate * self.horizon /
                                      (float(self.grid.resolution) * .25))))
         swept_footprint = expand_convex_footprint(self.footprint,
                                                  travel_rate * self.horizon / (2. * steps))
+        reach = max(self.radius, float(np.linalg.norm(swept_footprint, axis=1).max()))
+        reach += math.hypot(vx, vy) * self.horizon
+        if self.grid.box_allowed([x-reach, y-reach], [x+reach, y+reach]):
+            self.reason = 'corridor_command_inside'
+            return True
+        if not self.grid.footprint_allowed(x, y, yaw, self.footprint):
+            return self._reject('corridor_current_footprint_outside', pose, command, pose_age,
+                                sample_pose=pose, sample_time=0., footprint=self.footprint)
+        # Bound motion of EVERY footprint vertex between samples. Expand each
+        # sampled polygon by the maximum half-step vertex travel, covering the
+        # intervals too (including shallow corner grazing during a pure turn).
         cosine, sine = math.cos(yaw), math.sin(yaw)
         for index in range(steps):
             # Midpoint envelopes cover each entire interval. An envelope at

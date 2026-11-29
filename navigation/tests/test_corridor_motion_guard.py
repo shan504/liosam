@@ -185,6 +185,10 @@ class DDSBoundaryGate(unittest.TestCase):
         obj.cmd_received = obj.cmd_nonzero = obj.cmd_gate_accepted = 0
         obj.cmd_dropped = {'corridor_boundary': 0}
         obj.corridor_command_allowed = lambda command: False
+        obj.last_control_tick = None
+        obj.control_tick_gap = obj.max_control_tick_gap = 0.
+        obj.corridor_check_s = obj.max_corridor_check_s = 0.
+        obj.corridor_pose_age_s = None
         obj.stops = []
         obj.send_stop = lambda: obj.stops.append('stop')
         return obj
@@ -215,6 +219,11 @@ class DDSBoundaryGate(unittest.TestCase):
         node.last_raw_cmd = node.last_move = node.last_response = None
         node.clock_map = NS(status=lambda: {})
         node.sensor_timing = {}
+        node.corridor_tf_errors = (LookupError,)
+        node.corridor_latest = None
+        def no_tf(*args):
+            raise LookupError()
+        node.corridor_tf = NS(lookup_transform=no_tf)
         samples = []
         node.motion_status = NS(publish=lambda msg: samples.append(msg.data))
         node.publish_motion_status()

@@ -7,6 +7,7 @@ import json
 from collections import OrderedDict
 sys.path.insert(0, '/opt/go2_project/patches/dds')
 import rclpy
+from rclpy.executors import MultiThreadedExecutor, ExternalShutdownException
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import Bool, String
 from unitree_api.msg import Response
@@ -34,6 +35,10 @@ class LocalizedBridge(Go2EduBridge):
         self.cmd_dropped = dict.fromkeys(('motion_not_allowed','motion_disabled',
             'localization_invalid_or_stale','odometry_or_cloud_stale','corridor_boundary','nonfinite'),0)
         self.last_raw_cmd = None
+        self.last_control_tick = None
+        self.control_tick_gap = self.max_control_tick_gap = 0.0
+        self.corridor_check_s = self.max_corridor_check_s = 0.0
+        self.corridor_pose_age_s = None
         super().__init__()
         # Override only the 3D route's envelope. The standalone EDU patch keeps
         # its original limit; neither route amplifies a small command.
@@ -90,6 +95,7 @@ class LocalizedBridge(Go2EduBridge):
             return not self.motion_allowed
         if not any(abs(v) > 1e-9 for v in command):
             return True
+        started = time.monotonic()
         pose, age = None, float('inf')
         try:
             transform = self.corridor_tf.lookup_transform('map', 'base_footprint', self.corridor_latest)
@@ -102,8 +108,32 @@ class LocalizedBridge(Go2EduBridge):
             age = (self.get_clock().now().nanoseconds-stamp)/1e9
         except self.corridor_tf_errors + (ValueError,):
             pass
-        return self.corridor.check(pose, bounded_command(command, self.gate.max_linear,
-                                                         self.gate.max_yaw), age)
+        allowed = self.corridor.check(pose, bounded_command(command, self.gate.max_linear,
+                                                            self.gate.max_yaw), age)
+        self.corridor_pose_age_s = age if math.isfinite(age) else None
+        self.corridor_check_s = time.monotonic()-started
+        self.max_corridor_check_s = max(self.max_corridor_check_s, self.corridor_check_s)
+        return allowed
+
+    def control_timing(self):
+        """Read each TF edge separately to distinguish source lag from queue lag."""
+        ages = {}
+        if self.corridor is not None:
+            for parent, child in (('map', 'odom'), ('odom', 'base_link'),
+                                  ('base_link', 'base_footprint')):
+                try:
+                    transform = self.corridor_tf.lookup_transform(parent, child, self.corridor_latest)
+                    stamp = transform.header.stamp
+                    ages[parent+'->'+child] = round((self.get_clock().now().nanoseconds-
+                        (stamp.sec*1_000_000_000+stamp.nanosec))/1e9, 4)
+                except self.corridor_tf_errors:
+                    ages[parent+'->'+child] = None
+        return {'tick_gap_s': round(self.control_tick_gap, 4),
+                'max_tick_gap_s': round(self.max_control_tick_gap, 4),
+                'corridor_check_s': round(self.corridor_check_s, 5),
+                'max_corridor_check_s': round(self.max_corridor_check_s, 5),
+                'checked_pose_age_s': self.corridor_pose_age_s,
+                'tf_edge_ages_s': ages}
 
     def motion_inputs_fresh(self, now):
         return (self.motion_allowed and self.localization_valid and
@@ -215,6 +245,8 @@ class LocalizedBridge(Go2EduBridge):
             # just triggered StopMove. The guard keeps bounded geometric proof.
             text += '; corridor_diagnostics=' + json.dumps(
                 self.corridor.diagnostics(now), separators=(',', ':'), allow_nan=False)
+        text += '; control_timing=' + json.dumps(
+            self.control_timing(), separators=(',', ':'), allow_nan=False)
         # Receipt ages above are not acquisition/header ages. Keep both plus
         # raw/converted stamps so clock bias cannot masquerade as stale data.
         text += '; sensor_clock='+json.dumps(self.clock_map.status(), separators=(',', ':'))
@@ -236,6 +268,10 @@ class LocalizedBridge(Go2EduBridge):
 
     def control_tick(self):
         now = time.monotonic()
+        if self.last_control_tick is not None:
+            self.control_tick_gap = now-self.last_control_tick
+            self.max_control_tick_gap = max(self.max_control_tick_gap, self.control_tick_gap)
+        self.last_control_tick = now
         valid = self.motion_inputs_fresh(now)
         if valid and self.gate.command is not None:
             valid = self.corridor_command_allowed(self.gate.command)
@@ -254,11 +290,19 @@ def main(bridge_type=LocalizedBridge):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM,terminate)
     node = bridge_type()
+    # TF's listener uses a ReentrantCallbackGroup. With rclpy.spin's single
+    # thread its queue waits behind every full footprint/sweep check. Give TF
+    # a second worker; commands, validity, sensors and the 20Hz timer remain
+    # serialized in the default MutuallyExclusiveCallbackGroup, so a stop
+    # cannot race a cached Move. tf2 Buffer handles concurrent inserts/lookups.
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        executor.shutdown()
         if node.gate.set_enabled(False) and rclpy.ok():
             node.send_stop()
             time.sleep(0.05)

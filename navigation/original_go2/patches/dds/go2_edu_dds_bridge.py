@@ -43,7 +43,9 @@ class Go2EduBridge(Node):
         self._reported_clock_state = None
         self.setup_sensor_relay()
         self.request_pub = self.create_publisher(Request, "/api/sport/request", 10)
-        self.create_subscription(Twist, "/cmd_vel", self.on_cmd, 10)
+        # Only the newest intent matters; a queued burst must not replay old
+        # walking/turning commands after the executor catches up.
+        self.create_subscription(Twist, "/cmd_vel", self.on_cmd, 1)
         self.add_on_set_parameters_callback(self.on_parameters)
         self.create_timer(0.05, self.control_tick)
         self.get_logger().info("enable_control=%s" % self.gate.enabled)

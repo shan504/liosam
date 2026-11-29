@@ -145,12 +145,29 @@ class BoundaryGrid:
         result[inside] = self.allowed[cells[:,1],cells[:,0]]
         return result
 
+    def box_allowed(self, lower, upper):
+        """Conservative fast proof: EVERY cell in this bounding box is allowed.
+
+        A failed proof says nothing about the enclosed footprint: callers must
+        still run the exact polygon query. Include edge-touching cells here,
+        so rounding or a forbidden island can never produce a false approval.
+        """
+        bounds = (np.asarray([lower, upper], dtype=float)-self.origin)/self.resolution
+        if (bounds.shape != (2, 2) or not np.isfinite(bounds).all() or
+                (bounds[0] > bounds[1]).any() or (bounds < 0).any() or
+                (bounds >= [self.width, self.height]).any()):
+            return False
+        low, high = np.floor(bounds).astype(np.int64)
+        return bool(self.allowed[low[1]:high[1]+1, low[0]:high[0]+1].all())
+
     def footprint_allowed(self, x, y, yaw, footprint=None):
         local = PADDED_FOOTPRINT if footprint is None else np.asarray(footprint,dtype=float)
         if not np.isfinite([x,y,yaw]).all():
             return False
         c,s = math.cos(yaw),math.sin(yaw)
         polygon = local @ np.array([[c,s],[-s,c]]) + [x,y]
+        if self.box_allowed(polygon.min(axis=0), polygon.max(axis=0)):
+            return True
         relative = (polygon-self.origin)/self.resolution
         if (relative.min(axis=0) < -1e-8).any() or (relative.max(axis=0) > [self.width+1e-8,self.height+1e-8]).any():
             return False

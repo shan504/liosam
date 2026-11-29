@@ -2,7 +2,7 @@
   <BehaviorTree ID="RoutePoints">
     <RecoveryNode number_of_retries="3">
       <PipelineSequence>
-        <RateController hz="1.0">
+        <RateController hz="0.5">
           <ReactiveSequence>
             <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.30"/>
             <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>

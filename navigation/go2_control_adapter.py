@@ -33,12 +33,13 @@ class MidSensorInputs:
 
     def setup_sensor_relay(self):
         from nav_msgs.msg import Odometry
-        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import PointCloud2
 
         self.clock_map = UpstreamTimestamps()
-        self.create_subscription(Odometry, '/odom', self.accept_body_odom, qos_profile_sensor_data)
-        self.create_subscription(PointCloud2, '/point_cloud2', self.accept_mid_cloud, qos_profile_sensor_data)
+        latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Odometry, '/odom', self.accept_body_odom, latest)
+        self.create_subscription(PointCloud2, '/point_cloud2', self.accept_mid_cloud, latest)
         self.get_logger().info('运动桥使用 /odom 本体里程计和 /point_cloud2 机身坐标系 MID-360S 回波')
 
     def check_input(self, stream, msg, reason):

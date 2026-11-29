@@ -8,9 +8,28 @@ GO2 = Path(__file__).resolve().parents[1]/'original_go2/go2_3d'
 sys.path.insert(0,str(GO2))
 from navigation_diagnostics import ControlHistory, structured_status, status_event, GUARD_STATUS_MARKER
 from fault_recorder import FlightRecorder
+from navigation_diagnostics import TIMING_STATUS_MARKER
 
 
 class GroundDiagnostics(unittest.TestCase):
+    def test_control_timing_survives_text_clipping_and_expires(self):
+        timing = dict(tick_gap_s=.05, max_tick_gap_s=.07, corridor_check_s=.001,
+                      max_corridor_check_s=.02, checked_pose_age_s=.03,
+                      tf_edge_ages_s={'map->odom':.03, 'odom->base_link':.02,
+                                      'base_link->base_footprint':.03})
+        text = 'gate=forwarding Move requests; '+('x'*2300)
+        text += TIMING_STATUS_MARKER+json.dumps(timing)
+        history = ControlHistory()
+        history.status('control', text, 10.)
+        self.assertEqual(history.snapshot(10.1)['control_timing']['details'], timing)
+        self.assertFalse(history.snapshot(14.)['control_timing']['fresh'])
+        event = status_event('control', text)
+        self.assertEqual(event['control_timing']['details'], timing)
+        recorder = FlightRecorder()
+        recorder.observe('control', event, 10.)
+        self.assertEqual(recorder.oversize_events, 0)
+        self.assertEqual(recorder.events[-1][0]['data']['control_timing']['details'], timing)
+
     def test_live_ground_counts_persist_and_expire_without_claiming_free_space(self):
         history = ControlHistory()
         report = dict(state='publishing_current_obstacles',ground_state='current_scan_local_surfaces',

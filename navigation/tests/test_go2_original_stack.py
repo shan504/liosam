@@ -95,22 +95,22 @@ class OriginalNavigationIntegration(unittest.TestCase):
             self.assertEqual(follow['primary_controller'], 'dwb_core::DWBLocalPlanner')
             self.assertIn('ObstacleFootprint', follow['critics'])
             # Test the generated runtime file, not the unused legacy YAML.
-            # Restore the original stop/turn-or-0.30m/s forward candidates.
+            # Restore the original stop/turn-or-0.40m/s forward candidates.
             # Verify the generated file overrides the SDK's legacy 0.15 cap
             # without removing zero-X turning or the acceleration ramp.
             self.assertEqual(follow['vx_samples'], 2)
             self.assertEqual(follow['min_vel_x'], 0.)
             self.assertEqual(follow['min_speed_xy'], .01)
             self.assertEqual(follow['min_speed_theta'], .10)
-            self.assertEqual(follow['max_speed_xy'], .30)
+            self.assertEqual(follow['max_speed_xy'], .40)
             self.assertEqual(follow['trajectory_generator_name'], 'dwb_plugins::StandardTrajectoryGenerator')
             self.assertFalse(follow['limit_vel_cmd_in_traj'])
             self.assertTrue(follow['debug_trajectory_details'])
             self.assertEqual(follow['acc_lim_x'], .40)
             self.assertEqual(follow['decel_lim_x'], -.40)
-            # From rest the simulation window must reach the 0.30 candidate;
+            # From rest the simulation window must reach the 0.40 candidate;
             # a one-tick dynamic window would silently restore weak commands.
-            self.assertGreaterEqual(follow['acc_lim_x'] * follow['sim_time'], .30)
+            self.assertGreaterEqual(follow['acc_lim_x'] * follow['sim_time'], .40)
             self.assertEqual(follow['vtheta_samples'], 31)
             # Gentle field-road bends must have forward tracking candidates,
             # not only straight or a 0.75 m turn radius. Preserve the large
@@ -118,7 +118,7 @@ class OriginalNavigationIntegration(unittest.TestCase):
             yaw_step = 2 * follow['max_vel_theta'] / (follow['vtheta_samples'] - 1)
             self.assertLessEqual(yaw_step, .08 + 1e-9)
             self.assertGreaterEqual(follow['max_vel_x'] / yaw_step, 3.75 - 1e-9)
-            self.assertEqual(follow['max_vel_x'], .30)
+            self.assertEqual(follow['max_vel_x'], .40)
             self.assertEqual(follow['max_vel_theta'], 1.20)
             self.assertEqual(follow['rotate_to_heading_angular_vel'], 1.20)
             self.assertEqual(follow['acc_lim_theta'], 1.60)
@@ -132,7 +132,7 @@ class OriginalNavigationIntegration(unittest.TestCase):
             smoother = config['velocity_smoother']['ros__parameters']
             self.assertEqual(smoother['feedback'], 'OPEN_LOOP')
             self.assertEqual(smoother['smoothing_frequency'], 20.)
-            self.assertEqual(smoother['max_velocity'][0], .30)
+            self.assertEqual(smoother['max_velocity'][0], .40)
             self.assertEqual(smoother['min_velocity'][0], 0.)
             self.assertEqual(smoother['max_accel'][0], follow['acc_lim_x'])
             self.assertEqual(smoother['max_decel'][0], follow['decel_lim_x'])
@@ -146,6 +146,7 @@ class OriginalNavigationIntegration(unittest.TestCase):
             installed = ORIGINAL / bt_path.relative_to('/opt/go2_project')
             recovery = ET.parse(installed).find('./BehaviorTree/RecoveryNode')
             self.assertEqual(recovery.get('number_of_retries'), '3')
+            self.assertEqual(recovery.find('PipelineSequence/RateController').get('hz'), '0.5')
             self.assertEqual(recovery.find('Wait').get('wait_duration'), '2')
 
     def test_turn_envelope_reaches_bridge_without_amplifying_small_commands(self):
@@ -176,7 +177,7 @@ class OriginalNavigationIntegration(unittest.TestCase):
         gate.set_enabled(True)
         # Representative smoother ramp, cruise, slowdown, then stop. The
         # actuator bridge must neither retain an old cruise nor boost a ramp.
-        for i, vx in enumerate([.02, .18, .30, .30, .18, .02, 0.]):
+        for i, vx in enumerate([.02, .18, .30, .40, .40, .18, .02, 0.]):
             now = 10. + i * .05
             gate.receive(vx, 0., 0., now)
             action, command = gate.poll(now + .01, True)

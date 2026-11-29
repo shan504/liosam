@@ -18,6 +18,7 @@ MAX_SAMPLES = 2048
 MAX_GRID_CELLS = 65536
 MAX_STATUS_CHARS = 2048
 GUARD_STATUS_MARKER = '; corridor_diagnostics='
+TIMING_STATUS_MARKER = '; control_timing='
 
 
 def structured_status(value, marker=None):
@@ -61,6 +62,10 @@ def status_event(name, value):
                structured_status(value) if name == 'obstacle_status' else None)
     if details is not None:
         result['corridor_guard' if name == 'control' else 'ground_obstacles'] = details
+    if name == 'control':
+        timing = structured_status(value, TIMING_STATUS_MARKER)
+        if timing is not None:
+            result['control_timing'] = timing
     # FlightRecorder's total event cap is 4096 bytes. Leave headroom for its
     # source/timestamp envelope instead of losing all structured detail there.
     while len(json.dumps(result,ensure_ascii=False).encode('utf-8')) > 3072 and result['text']:
@@ -141,6 +146,10 @@ class ControlHistory:
         if details is not None:
             key = 'corridor_guard' if name == 'control' else 'ground_obstacles'
             self.structured_statuses[key] = (now, details)
+        if name == 'control':
+            timing = structured_status(value, TIMING_STATUS_MARKER)
+            if timing is not None:
+                self.structured_statuses['control_timing'] = (now, timing)
         value = str(value)[:MAX_STATUS_CHARS]
         self.statuses[name] = (now, value)
         if name != 'operator':
@@ -295,7 +304,7 @@ class ControlHistory:
             receipt_age_s=age(now,self.structured_statuses[name][0]) if name in self.structured_statuses else None,
             fresh=name in self.structured_statuses and age(now,self.structured_statuses[name][0]) <= 3.,
             **(self.structured_statuses[name][1] if name in self.structured_statuses else {}))
-            for name in ('ground_obstacles','corridor_guard')}
+            for name in ('ground_obstacles','corridor_guard','control_timing')}
         return dict(reason=reason, window_s=self.window, route=self.route.copy(), **structured,
             commands={name: self._command_summary(name, now) for name in self.commands},
             odometry=odom, local_costmap=self._grid_summary(now, ros_now, odom), plan=plan,
