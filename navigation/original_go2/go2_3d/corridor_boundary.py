@@ -1,7 +1,7 @@
 """Authoritative surveyed-road boundary for map, keepout filters and commands.
 
-The graded mask uses 100 for forbidden cells and 0..99 within the recorded
-road. These soft costs favor its center without clearing real live obstacles.
+The binary mask uses 100 outside the recorded road and 0 in every confirmed
+road cell. Live obstacle layers remain independent of this static permission.
 """
 import hashlib
 import math
@@ -57,6 +57,41 @@ def polygon_cells(vertices, resolution, origin=(0., 0.)):
     return cells[intersects]
 
 
+def recorded_footprint_cells(vertices, resolution, origin=(0., 0.)):
+    """Rasterize an observed body, including Nav2's inclusive edge samples.
+
+    The containment query above deliberately uses positive-area intersections.
+    DWB instead scores floor-indexed vertices and inclusive Bresenham edges
+    (Humble dwb_critics/line_iterator.hpp). At an exact grid boundary those
+    include cells absent from the positive-area polygon. Leaving them lethal
+    can reject every trajectory at the very same recorded start pose.
+
+    This adds only that recorded polygon's edge raster, without enlarging its
+    physical footprint or dilating the road. Check both edge directions since
+    DWB and the rotation collision checker traverse the closing edge differently.
+    """
+    interior = polygon_cells(vertices, resolution, origin)
+    vertices = np.asarray(vertices, dtype=float)
+    indices = np.floor((vertices-np.asarray(origin))/resolution).astype(np.int64)
+    pieces = [interior]
+    for first, last in zip(indices, np.roll(indices, -1, axis=0)):
+        for a, b in ((first, last), (last, first)):
+            delta = b-a
+            major = int(np.argmax(np.abs(delta)))
+            minor = 1-major
+            steps = int(abs(delta[major]))
+            if steps == 0:
+                pieces.append(a[None, :])
+                continue
+            along = np.arange(steps+1, dtype=np.int64)
+            edge = np.empty((steps+1, 2), dtype=np.int64)
+            edge[:, major] = a[major] + np.sign(delta[major])*along
+            across = (steps//2 + along*abs(delta[minor]))//steps
+            edge[:, minor] = a[minor] + np.sign(delta[minor])*across
+            pieces.append(edge)
+    return np.unique(np.concatenate(pieces), axis=0)
+
+
 class BoundaryGrid:
     def __init__(self, allowed, resolution, origin):
         self.allowed = np.asarray(allowed, dtype=bool)
@@ -82,9 +117,9 @@ class BoundaryGrid:
         data = np.asarray(msg.data)
         if (not isinstance(info.width,int) or not isinstance(info.height,int) or
                 info.width <= 0 or info.height <= 0 or data.size != info.width*info.height or
-                data.ndim != 1 or data.dtype.kind not in 'iu' or (data < 0).any() or (data > 100).any()):
-            raise ValueError('通行带 mask 必须是 0..100 的整数，尺寸必须完整')
-        return cls((data < 100).reshape(info.height,info.width),info.resolution,
+                data.ndim != 1 or data.dtype.kind not in 'iu' or not np.isin(data, [0, 100]).all()):
+            raise ValueError('通行带 mask 必须是 0/100 二值整数，尺寸必须完整')
+        return cls((data == 0).reshape(info.height,info.width),info.resolution,
                    [pose.position.x,pose.position.y])
 
     def contains(self, xy):
@@ -123,66 +158,6 @@ def _hash(path):
     return digest.hexdigest()
 
 
-def _bounded_obstacle_distance(supported, limit):
-    """Exact Euclidean cell distance up to limit, using only existing NumPy.
-
-    A row's nearest forbidden column is found with two cumulative scans. The
-    minimum of those squared horizontal distances plus each row offset squared
-    is the 2D Euclidean distance. Rows farther than limit cannot improve a
-    clipped result. This avoids an optional SciPy import late in map export.
-    """
-    supported = np.pad(supported, 1, constant_values=False)
-    height, width = supported.shape
-    columns = np.arange(width, dtype=np.int64)[None, :]
-    left = np.maximum.accumulate(np.where(supported, -width, columns), axis=1)
-    right = np.minimum.accumulate(np.where(supported, 2*width, columns)[:, ::-1],
-                                  axis=1)[:, ::-1]
-    horizontal = np.minimum(np.minimum(columns-left, right-columns), limit).astype(float)
-    horizontal *= horizontal
-    squared = horizontal.copy()
-    for offset in range(1, min(limit, height-1)+1):
-        np.minimum(squared[offset:], horizontal[:-offset] + offset*offset,
-                   out=squared[offset:])
-        np.minimum(squared[:-offset], horizontal[offset:] + offset*offset,
-                   out=squared[:-offset])
-    return np.sqrt(squared[1:-1, 1:-1])
-
-
-def center_preference(mask, resolution):
-    """Graded keepout costs in bounded tiles; no erosion of the allowed road.
-
-    Humble map_server's raw mode preserves bytes 0..100, and KeepoutFilter maps
-    them to 0..254 then max-merges AFTER all costmap plugins. Costs 0..99 are
-    nonlethal; 100 alone defines the exact containment boundary. This is only a
-    road-edge preference, not a second inflation layer around live obstacles.
-    """
-    radius = .50
-    if not math.isfinite(resolution) or resolution <= 0:
-        raise ValueError('Corridor resolution must be finite and positive')
-    # Distances beyond the influence radius produce the same zero cost. Include
-    # the half-cell boundary correction before choosing the exact-distance cap.
-    distance_limit = math.ceil(radius/resolution + .5)
-    body_clearance = float(np.min(np.max(np.abs(PADDED_FOOTPRINT),axis=0)))
-    halo = math.ceil(radius/resolution)+2
-    height,width = mask.shape
-    block = max(1,65536//width)
-    for first in range(0,height,block):
-        last = min(height,first+block)
-        lo,hi = max(0,first-halo),min(height,last+halo)
-        supported = np.asarray(mask[lo:hi] < 100)
-        distance = _bounded_obstacle_distance(supported, distance_limit)
-        distance = np.maximum(0.,distance*resolution-.5*resolution)
-        fraction = np.clip((radius-distance)/(radius-body_clearance),0.,1.)
-        costs = np.rint(99*fraction**2).astype('u1')
-        selected = slice(first-lo,last-lo)
-        target = mask[first:last]
-        inside = supported[selected]
-        target[inside] = costs[selected][inside]
-    return dict(kind='boundary_distance_squared',radius_m=radius,
-                full_cost_clearance_m=body_clearance,maximum_soft_occupancy=99,
-                hard_forbidden_occupancy=100)
-
-
 def export_boundary(directory, allowed_cells, *, body_cells=()):
     """Restrict the real static nav grid, after denoising, and write its mask."""
     directory = Path(directory)
@@ -215,20 +190,23 @@ def export_boundary(directory, allowed_cells, *, body_cells=()):
             rows = slice(y,min(height,y+max(1,65536//width)))
             blocked = mask[rows] == 100
             source[rows][blocked] = 0
+            # The operator's recorded free-space declaration is authoritative
+            # for this static map, including its edges and old obstacle pixels.
+            # Keepout max-merging still preserves NEW live obstacle markings.
+            source[rows][~blocked] = 254
             count += int(np.count_nonzero(~blocked))
         if not count:
             raise ValueError('本地图没有有效通行带；不会自动切换成全地图导航')
-        preference = center_preference(mask,resolution)
         source.flush(); mask.flush()
         write_observed_free(source,directory/'observed_free.npz',lower)
     finally:
         source._mmap.close(); mask._mmap.close()
     descriptor = dict(nav,image='corridor_keepout.pgm',mode='raw')
     (directory/'corridor_keepout.yaml').write_text(yaml.safe_dump(descriptor))
-    return dict(version=2,mode='surveyed_corridor_only',frame_id='map',
+    return dict(version=3,mode='surveyed_corridor_only',frame_id='map',
                 mask_yaml='corridor_keepout.yaml',mask_image='corridor_keepout.pgm',
                 mask_sha256=_hash(directory/'corridor_keepout.pgm'),allowed_cells=count,
-                recorded_body_cells=len(body_cells),center_preference=preference,
+                recorded_body_cells=len(body_cells),interior_policy='all_confirmed_cells_free',
                 body_evidence='recorded_optimized_body_footprint_with_scan_continuity',
                 mask_topic=MASK_TOPIC,filter_info_topic=INFO_TOPIC)
 
@@ -236,8 +214,9 @@ def export_boundary(directory, allowed_cells, *, body_cells=()):
 def validate_boundary(directory, metadata):
     directory = Path(directory)
     descriptor = metadata.get('corridor_boundary')
-    if (not isinstance(descriptor,dict) or descriptor.get('version') != 2 or
+    if (not isinstance(descriptor,dict) or descriptor.get('version') != 3 or
             descriptor.get('mode') != 'surveyed_corridor_only' or
+            descriptor.get('interior_policy') != 'all_confirmed_cells_free' or
             descriptor.get('mask_yaml') != 'corridor_keepout.yaml' or
             descriptor.get('mask_image') != 'corridor_keepout.pgm' or
             descriptor.get('mask_topic') != MASK_TOPIC or descriptor.get('filter_info_topic') != INFO_TOPIC):
@@ -260,11 +239,13 @@ def validate_boundary(directory, metadata):
         for first in range(0,height,block):
             rows = slice(first,min(height,first+block))
             values = pixels[rows]
-            if (values > 100).any():
-                raise ValueError('通行带 mask 像素必须是 raw 0..100')
+            if not np.isin(values, [0, 100]).all():
+                raise ValueError('通行带 mask 像素必须是 raw 0/100 二值')
             blocked = values == 100
             if np.any(blocked & (nav_pixels[rows] != 0)):
                 raise ValueError('静态地图在通行带外仍有可通行区域')
+            if np.any(~blocked & (nav_pixels[rows] != 254)):
+                raise ValueError('人工确认通行区的静态栅格未全部设为可通行')
             count += int(np.count_nonzero(~blocked))
         if count != descriptor['allowed_cells']:
             raise ValueError('通行带 mask 数量与记录不符')

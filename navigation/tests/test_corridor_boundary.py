@@ -1,6 +1,7 @@
 """Strict production surveyed-road boundary, without ROS or a moving robot."""
 import ast
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -74,33 +75,12 @@ class BoundaryGeometry(unittest.TestCase):
         self.assertFalse(grid.footprint_allowed(3.4,1.45,math.pi/4))
         self.assertGreater(len(polygon_cells([[-.4,-.2],[-.4,.2],[.4,.2],[.4,-.2]],.05)),100)
 
-    def test_raw_gradient_favors_center_without_narrowing_or_changing_live_obstacle_cost(self):
-        from corridor_boundary import center_preference
-        mask=np.full((80,220),100,dtype='u1')
-        mask[30:50,20:200]=0
-        allowed=mask<100
-        center_preference(mask,.05)
-        np.testing.assert_array_equal(mask<100,allowed)
-        self.assertGreater(mask[31,100],mask[36,100])
-        self.assertGreater(mask[36,100],mask[39,100])
-        self.assertLessEqual(mask[allowed].max(),99)
-        costs=np.rint(mask.astype(float)*254/100).astype('u1')
-        self.assertTrue((costs[allowed]<253).all())
-        live=np.zeros_like(costs);live[39,100]=254
-        merged=np.maximum(live,costs)
-        self.assertEqual(merged[39,100],254)
-        # An obstacle elsewhere cannot create an extra inflation radius through this mask.
-        np.testing.assert_array_equal(merged[38,:],costs[38,:])
-        grid=BoundaryGrid.from_message(grid_message(allowed))
-        self.assertTrue(grid.footprint_allowed(3.,1.,0.))
-
     def test_strict_mask_and_filter_info(self):
         good = grid_message(np.ones((4,4),dtype=bool))
         self.assertTrue(BoundaryGrid.from_message(good).contains([[-.95,-.95]])[0])
-        good.data[0]=99
-        self.assertTrue(BoundaryGrid.from_message(good).contains([[-.975,-.975]])[0])
         for mutate in (lambda m:setattr(m.header,'frame_id','odom'),
                        lambda m:m.data.__setitem__(0,-1),
+                       lambda m:m.data.__setitem__(0,99),
                        lambda m:m.data.__setitem__(0,101),
                        lambda m:m.data.__setitem__(0,1.5),
                        lambda m:m.data.pop(),
@@ -117,6 +97,58 @@ class BoundaryGeometry(unittest.TestCase):
 
 
 class StrictMapBoundary(unittest.TestCase):
+    def test_all_confirmed_cells_free_in_static_map_and_binary_mask_two_shapes(self):
+        from corridor_boundary import export_boundary
+        from grid_io import create_pgm,read_pgm
+        with tempfile.TemporaryDirectory() as tmp:
+            for name,turn in [('free_straight',False),('free_corner',True)]:
+                with self.subTest(map=name):
+                    directory=Path(tmp)/name
+                    directory.mkdir()
+                    # Include real old obstacle (0), unknown (205), and free
+                    # (254) pixels; the confirmed set must override them all.
+                    source=create_pgm(directory/'nav.pgm',80,70,fill=205)
+                    source[:,::3]=0;source[:,1::3]=254
+                    source.flush();source._mmap.close()
+                    nav=dict(image='nav.pgm',resolution=.05,origin=[-2.,-1.5,0.],
+                             mode='trinary',negate=0,occupied_thresh=.65,free_thresh=.25)
+                    (directory/'nav.yaml').write_text(yaml.safe_dump(nav))
+                    allowed=np.zeros((70,80),dtype=bool)
+                    allowed[20:40,10:70]=True
+                    if turn:allowed[40:60,50:70]=True
+                    y,x=np.nonzero(allowed)
+                    cells=set(zip(x-40,y-30))
+                    descriptor=export_boundary(directory,cells)
+                    validate_boundary(directory,{'corridor_boundary':descriptor})
+                    mask=read_pgm(directory/'corridor_keepout.pgm')
+                    static=read_pgm(directory/'nav.pgm')
+                    try:
+                        np.testing.assert_array_equal(mask[::-1],np.where(allowed,0,100))
+                        np.testing.assert_array_equal(static[::-1],np.where(allowed,254,0))
+                        self.assertEqual(descriptor['interior_policy'],'all_confirmed_cells_free')
+                        # Keepout is a max merge; static permission never
+                        # clears a fresh live obstacle inside the same road.
+                        live=np.zeros(allowed.shape,dtype='u1');live[30,40]=254
+                        merged=np.maximum(live,np.where(allowed,0,254))
+                        self.assertEqual(merged[30,40],254)
+                        self.assertTrue((merged[~allowed]==254).all())
+                    finally:
+                        mask._mmap.close();static._mmap.close()
+                    static=read_pgm(directory/'nav.pgm',mode='r+')
+                    static[70-1-30,40]=0
+                    static.flush();static._mmap.close()
+                    with self.assertRaisesRegex(ValueError,'未全部设为可通行'):
+                        validate_boundary(directory,{'corridor_boundary':descriptor})
+                    static=read_pgm(directory/'nav.pgm',mode='r+')
+                    static[70-1-30,40]=254
+                    static.flush();static._mmap.close()
+                    mask=read_pgm(directory/'corridor_keepout.pgm',mode='r+')
+                    mask[70-1-30,40]=99
+                    mask.flush();mask._mmap.close()
+                    descriptor['mask_sha256']=hashlib.sha256((directory/'corridor_keepout.pgm').read_bytes()).hexdigest()
+                    with self.assertRaisesRegex(ValueError,'0/100 二值'):
+                        validate_boundary(directory,{'corridor_boundary':descriptor})
+
     def test_two_map_names_and_frames_default_prepare_cache_body_start_and_full_geometry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -132,6 +164,7 @@ class StrictMapBoundary(unittest.TestCase):
                     self.assertEqual(digest_tree(record['version']),before)
                     self.assertGreater(meta['corridor_boundary']['recorded_body_cells'],0)
                     np.testing.assert_array_equal(pixels[~grid.allowed],0)
+                    np.testing.assert_array_equal(pixels[grid.allowed],254)
                     probes=apply(np.array([[.1,0.,0.],[2.,0.,0.],[3.5,0.,0.],
                                            [2.,.85,0.],[-1.,0.,0.]]),record['lane'])[:,:2]
                     np.testing.assert_array_equal(grid.contains(probes),[True,True,True,False,False])

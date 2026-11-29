@@ -15,7 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 for path in (ROOT/'navigation', ROOT/'noetic', ROOT/'navigation/original_go2/go2_3d'):
     sys.path.insert(0, str(path))
-from corridor_boundary import center_preference, validate_boundary
+from corridor_boundary import validate_boundary
 from grid_io import read_pgm
 from prepare_go2_map import prepare
 from test_surveyed_corridor_map import make_recording, save_recording, digest_tree
@@ -32,58 +32,7 @@ def no_scipy():
     return patch('builtins.__import__', side_effect=checked)
 
 
-def expected_costs(allowed, distances, resolution):
-    # Independent public cost policy, with exact distances supplied by the
-    # geometry oracle rather than the implementation's distance transform.
-    clearance = np.maximum(0., distances*resolution - .5*resolution)
-    grade = np.rint(99*np.clip((.5-clearance)/(.5-.23), 0., 1.)**2).astype('u1')
-    return np.where(allowed, grade, 100).astype('u1')
-
-
-def brute_distances(allowed):
-    padded = np.pad(allowed, 1, constant_values=False)
-    forbidden = np.argwhere(~padded)-1
-    result = np.zeros(allowed.shape)
-    for y, x in np.argwhere(allowed):
-        result[y, x] = np.sqrt(np.min(np.sum((forbidden-[y, x])**2, axis=1)))
-    return result
-
-
 class WithoutScipy(unittest.TestCase):
-    def test_exact_grades_on_different_roads_and_resolutions(self):
-        straight = np.zeros((32, 40), dtype=bool)
-        straight[:, 10:30] = True
-        turning = np.zeros((31, 36), dtype=bool)
-        turning[2:13, 2:31] = True
-        turning[10:29, 20:33] = True
-        turning[11, 24] = False
-        open_area = np.ones((26, 30), dtype=bool)
-        for name, allowed in [('straight', straight), ('turning', turning), ('open', open_area)]:
-            distance = brute_distances(allowed)
-            for resolution in (.02, .05, .20, .75):
-                with self.subTest(map=name, resolution=resolution), no_scipy():
-                    mask = np.where(allowed, 0, 100).astype('u1')
-                    center_preference(mask, resolution)
-                    np.testing.assert_array_equal(mask, expected_costs(allowed, distance, resolution))
-                    np.testing.assert_array_equal(mask < 100, allowed)
-
-    def test_tiling_has_no_seam_and_nearby_hole_stays_forbidden(self):
-        # At this width center_preference changes tiles every 728 rows.
-        # The single blocked return lies inside the halo just before that seam.
-        height, width = 1500, 90
-        yy, xx = np.indices((height, width))
-        allowed = (xx >= 30) & (xx < 60)
-        allowed[721, 45] = False
-        distance = np.minimum.reduce([
-            xx-29., 60.-xx, yy+1., height-yy,
-            np.hypot(yy-721., xx-45.),
-        ])
-        distance = np.maximum(distance, 0.)
-        mask = np.where(allowed, 0, 100).astype('u1')
-        with no_scipy():
-            center_preference(mask, .05)
-        np.testing.assert_array_equal(mask, expected_costs(allowed, distance, .05))
-
     def test_real_prepare_two_map_frames_and_cache_without_scipy(self):
         with tempfile.TemporaryDirectory() as tmp, no_scipy():
             root = Path(tmp)
@@ -100,7 +49,8 @@ class WithoutScipy(unittest.TestCase):
                     mask = read_pgm(bundle/'corridor_keepout.pgm')
                     try:
                         self.assertTrue(np.any(mask == 100))
-                        self.assertTrue(np.any((mask > 0) & (mask < 100)))
+                        self.assertTrue(np.any(mask == 0))
+                        self.assertTrue(np.isin(mask, [0, 100]).all())
                     finally:
                         mask._mmap.close()
 

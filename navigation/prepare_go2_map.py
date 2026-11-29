@@ -37,7 +37,8 @@ from mapping_store import _keys
 from navigation_grid import current_settings
 from terrain import build_terrain, load_terrain, GroundWithRoadReference, TerrainModel
 from live_ground import ground_candidates, grounded_components
-from corridor_boundary import (export_boundary, validate_boundary, polygon_cells, PADDED_FOOTPRINT)
+from corridor_boundary import (export_boundary, validate_boundary, polygon_cells,
+                               recorded_footprint_cells, PADDED_FOOTPRINT)
 
 
 class Progress:
@@ -71,6 +72,7 @@ def cache_key(version, inputs, *, geometry_only=False):
         # Only these boundary primitives contribute to the expensive geometry.
         # Gradient/export-policy fixes must not reaggregate millions of points.
         digest.update(inspect.getsource(polygon_cells).encode())
+        digest.update(inspect.getsource(recorded_footprint_cells).encode())
         digest.update(PADDED_FOOTPRINT.tobytes())
     else:
         dependencies.append(GO2/'corridor_boundary.py')
@@ -358,7 +360,7 @@ def recorded_body_cells(keyframes, scans, survey, ground, mount, resolution):
             yaw = math.atan2(pose[1,0],pose[0,0])
             c,s = math.cos(yaw),math.sin(yaw)
             polygon = PADDED_FOOTPRINT @ np.array([[c,s],[-s,c]]) + pose[:2,3]
-            cells.update(map(tuple,polygon_cells(polygon,resolution)))
+            cells.update(map(tuple,recorded_footprint_cells(polygon,resolution)))
     return cells
 
 
