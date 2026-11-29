@@ -38,7 +38,7 @@ if [[ $mode == check ]]; then
     exec /usr/bin/python3 -u "$here/check_stop.py"
 fi
 files=("$HOME/go2_model_live.pyz" "$here/dense_map.py" "$here/bridge_topics.json" "$here/foxglove_endpoint.py" "$here/display_map_frame.py"
-       "$here/../navigation/obstacle_view.py" "$here/mapping_front_filter.py"
+       "$here/../navigation/obstacle_view.py" "$here/../navigation/driver_geometry.py" "$here/mapping_front_filter.py"
        "$here/surveyed_corridor.py" "$here/corridor_recorder.py"
        "$here/native_lio_seed.py" "$here/native_cloud.py" "$here/native_mount.py"
        "$here/native_inspect_tf.py" "$here/mount_setup.py" "$here/check_returns.py")
@@ -59,7 +59,9 @@ fi
 for file in "${files[@]}"; do
     [[ -r $file ]] || { echo "缺少启动文件：$file" >&2; exit 1; }
 done
-livox_share=$(rospack find livox_ros_driver2)
+driver_config=$(roslaunch --dump-params livox_ros_driver2 msg_MID360s.launch | \
+    /usr/bin/python3 "$here/../navigation/driver_geometry.py" --launch-config-path)
+driver_geometry=$(/usr/bin/python3 "$here/../navigation/driver_geometry.py" "$driver_config")
 mkdir -p "$HOME/.ros"
 exec 9>"$HOME/.ros/go2_one_command_start.lock"
 flock -n 9 || { echo '本启动脚本已经运行，请查看原启动窗口。' >&2; exit 1; }
@@ -68,7 +70,7 @@ expected_nodes=$(roslaunch --nodes livox_ros_driver2 msg_MID360s.launch)
 if [[ $mode != native ]]; then
     expected_nodes+=$'\n'$(roslaunch --nodes lio_sam module_loam.launch)
 fi
-state=$(/usr/bin/python3 - "$expected_nodes" "$livox_share/config/MID360s_config.json" <<'PY'
+state=$(/usr/bin/python3 - "$expected_nodes" "$driver_config" <<'PY'
 from ipaddress import IPv4Address
 import json
 import socket
@@ -336,6 +338,7 @@ if [[ $master_state == reuse ]] && [[ $(rosparam get /use_sim_time 2>/dev/null |
     echo '现有 ROS master 使用仿真时钟。请在原会话结束后重新启动实机建图。' >&2
     exit 1
 fi
+rosparam set /go2_driver_geometry "$driver_geometry"
 if [[ $bridge_state == start ]]; then
     bridge_args=(port:=8766)
     display_topics=$(/usr/bin/python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "$here/bridge_topics.json")

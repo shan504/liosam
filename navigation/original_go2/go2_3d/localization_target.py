@@ -113,32 +113,42 @@ class LocalizationTarget:
         self._points.setflags(write=False)
         self._index = o3d.geometry.KDTreeFlann(self._map)
         self._cached = None
+        self._cached_support = None
         self.cache_hits = self.cache_misses = 0
 
-    def get(self, center):
+    def get(self, center, *, need_coarse=True):
         center = np.asarray(center, dtype=np.float64)
         if center.shape != (3,) or not np.isfinite(center).all():
             raise ValueError('localization target center must be a finite XYZ vector')
         if (self._cached is not None and
                 np.linalg.norm(center-self._cached.center) <= self.recenter_distance):
             self.cache_hits += 1
+            if need_coarse and self._cached.coarse is None:
+                # A new initialpose may reuse a tracking-only target. Prepare
+                # the coarse cloud lazily from original support, not averaged
+                # fine centroids. Ordinary tracking needs no coarse normals.
+                coarse = bounded_cloud(self._cached_support, self.coarse_voxel, self.coarse_limit)
+                self._cached = TargetClouds(coarse, self._cached.fine,
+                                           self._cached.center, self._cached.radius)
             return self._cached
         # Query extra support once so every cache hit still contains the full
         # requested radius around its current pose, including at the boundary.
         support = self.radius + self.recenter_distance
         _, indices, _ = self._index.search_radius_vector_3d(center, support)
         nearby = self._points[np.sort(np.asarray(indices, dtype=np.int64))]
-        coarse = bounded_cloud(nearby, self.coarse_voxel, self.coarse_limit)
+        coarse = (bounded_cloud(nearby, self.coarse_voxel, self.coarse_limit)
+                  if need_coarse else None)
         fine = bounded_cloud(nearby, self.fine_voxel, self.fine_limit)
         saved_center = center.copy()
         saved_center.setflags(write=False)
         cached = TargetClouds(coarse, fine, saved_center, support)
         self._cached = cached
+        self._cached_support = nearby
         self.cache_misses += 1
         return cached
 
     def diagnostics(self):
         cached = self._cached
         return dict(cache_hits=self.cache_hits, cache_misses=self.cache_misses,
-                    target_coarse=0 if cached is None else len(cached.coarse.points),
+                    target_coarse=0 if cached is None or cached.coarse is None else len(cached.coarse.points),
                     target_fine=0 if cached is None else len(cached.fine.points))

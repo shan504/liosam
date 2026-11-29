@@ -107,6 +107,25 @@ class LocalizationTargetTests(unittest.TestCase):
                 empty = target.get(offset+[200, 0, 0])
                 self.assertEqual(len(empty.fine.points), 0)
 
+    def test_tracking_recenter_prepares_only_fine_covariances(self):
+        points = np.random.default_rng(411).uniform([-18., -4., -1.], [18., 4., 3.], (12000, 3))
+        target = target_module.LocalizationTarget(points, radius=15., coarse_limit=300, fine_limit=800)
+        initial = target.get([0., 0., 0.])
+        before = Cloud.normal_calls
+        tracking = target.get([3., 0., 0.], need_coarse=False)
+        self.assertIsNone(tracking.coarse)
+        self.assertEqual(Cloud.normal_calls-before, 1)
+        self.assertEqual(target.diagnostics()['target_coarse'], 0)
+        self.assertIs(target.get([3.1, 0., 0.], need_coarse=False), tracking)
+        self.assertEqual(Cloud.normal_calls-before, 1)
+        # A later manual initial pose may need coarse matching at the same
+        # cached location. Reuse the exact fine geometry and prepare only coarse.
+        capture = target.get([3.1, 0., 0.])
+        self.assertIs(capture.fine, tracking.fine)
+        self.assertIsNotNone(capture.coarse)
+        self.assertEqual(Cloud.normal_calls-before, 2)
+        self.assertIsNot(initial.fine, tracking.fine)
+
     def test_normal_sign_and_covariance_eigenvalues(self):
         result = Cloud()
         result.points = np.zeros((6, 3))

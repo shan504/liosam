@@ -72,18 +72,20 @@ class Mapper(Node):
                         registration_period=0.5, validity_timeout=1.0,
                         correspondence_distance=0.7, min_fitness=0.55, max_rmse=0.20,
                         max_translation=0.6, max_rotation=0.35,
-                        localization_voxel_size=0.15, localization_correspondence=0.70,
+                        localization_voxel_size=0.20, localization_correspondence=0.90,
+                        localization_scan_radius=12.0, localization_submap_radius=15.0,
+                        localization_registration_period=0.4, localization_result_timeout=2.0,
                         localization_coarse_voxel=0.30,
-                        localization_max_source_points=6000, localization_max_target_points=20000,
+                        localization_max_source_points=3000, localization_max_target_points=10000,
                         localization_initial_correspondence=1.20,
                         localization_initial_max_translation=3.0,
                         localization_initial_max_rotation_degrees=90.0,
-                        localization_coarse_iterations=20, localization_fine_iterations=20,
+                        localization_coarse_iterations=16, localization_fine_iterations=12,
                         localization_max_translation=1.0, localization_max_rotation_degrees=45.0,
-                        localization_min_fitness=0.20, localization_max_rmse=0.20,
+                        localization_min_fitness=0.20, localization_max_rmse=0.25,
                         stationary_translation_limit=0.35, stationary_rotation_limit_degrees=12.0,
-                        localization_hold_timeout=3.0, localization_hold_distance=1.0,
-                        localization_hold_rotation_degrees=60.0, localization_odom_timeout=0.3,
+                        localization_hold_timeout=5.0, localization_hold_distance=1.5,
+                        localization_hold_rotation_degrees=120.0, localization_odom_timeout=0.3,
                         correction_alpha=0.25,auto_initialize=True,initial_from_map_start=True,
                         initial_x=0.0,initial_y=0.0,initial_z=0.0,initial_yaw_degrees=0.0)
         defaults.update(loop_closure_enabled=True, mapping_backend='lidar', map_frame='map')
@@ -124,7 +126,10 @@ class Mapper(Node):
                      'localization_hold_rotation_degrees', 'localization_odom_timeout',
                      'localization_voxel_size', 'localization_coarse_voxel',
                      'localization_initial_correspondence', 'localization_initial_max_translation',
-                     'localization_initial_max_rotation_degrees', 'submap_radius'):
+                     'localization_initial_max_rotation_degrees', 'submap_radius',
+                     'localization_scan_radius', 'localization_submap_radius',
+                     'localization_registration_period', 'localization_result_timeout',
+                     'localization_max_rmse'):
             if not np.isfinite(self.p[name]) or self.p[name] <= 0:
                 raise ValueError(f'{name} must be finite and positive')
         for name in ('localization_max_source_points', 'localization_max_target_points',
@@ -133,6 +138,12 @@ class Mapper(Node):
             minimum = 100 if name.endswith('points') else 1
             if isinstance(value, bool) or not np.isfinite(value) or int(value) != value or value < minimum:
                 raise ValueError(f'{name} must be an integer >= {minimum}')
+        if not 0 < self.p['localization_min_fitness'] <= 1:
+            raise ValueError('localization_min_fitness must be in (0, 1]')
+        if self.p['localization_submap_radius'] < self.p['localization_scan_radius']:
+            raise ValueError('localization submap must cover the source scan radius')
+        if self.p['localization_result_timeout'] > self.p['localization_hold_timeout']:
+            raise ValueError('localization result deadline must fit inside odometry hold')
         map_name(self.p['map_name'])
         self.lock = threading.RLock()
         self.generation = 0
@@ -197,7 +208,7 @@ class Mapper(Node):
                 raise ValueError('Missing/empty 3D map.pcd; localization cannot start')
             self.localization_points = np.asarray(cloud(self.points,self.p['localization_voxel_size']).points).copy()
             self.localization_target = LocalizationTarget(
-                self.localization_points, radius=self.p['submap_radius'],
+                self.localization_points, radius=self.p['localization_submap_radius'],
                 coarse_voxel=self.p['localization_coarse_voxel'],
                 fine_voxel=self.p['localization_voxel_size'],
                 fine_limit=self.p['localization_max_target_points'])
@@ -212,7 +223,13 @@ class Mapper(Node):
                 f'{self.p["localization_initial_max_rotation_degrees"]:.0f}deg; '
                 f'source/target limits {self.p["localization_max_source_points"]}/'
                 f'{self.p["localization_max_target_points"]}; freshness '
-                f'{self.p["validity_timeout"]:.1f}s; final quality checks retained')
+                f'{self.p["validity_timeout"]:.1f}s live input / '
+                f'{self.p["localization_result_timeout"]:.1f}s solver result; '
+                f'scan/submap radii {self.p["localization_scan_radius"]:.1f}/'
+                f'{self.p["localization_submap_radius"]:.1f}m; '
+                f'odom hold {self.p["localization_hold_timeout"]:.1f}s / '
+                f'{self.p["localization_hold_distance"]:.1f}m / '
+                f'{self.p["localization_hold_rotation_degrees"]:.0f}deg; final quality checks retained')
             self.get_logger().info('Loaded 3D map; automatic initialization from saved mapping start'
                                    if self.p['auto_initialize'] and self.p['initial_from_map_start'] else
                                    'Loaded 3D map; waiting for configured or manual /initialpose')
@@ -256,7 +273,9 @@ class Mapper(Node):
         self.create_timer(0.05, self.process_pending_clouds)
         self.configure_navigation_tf()
         self.create_timer(self.p['map_publish_period'], self.publish_map)
-        self.registration_timer = self.create_timer(self.p['registration_period'], self.process,
+        period = (self.p['localization_registration_period'] if self.p['mode'] == 'localization'
+                  else self.p['registration_period'])
+        self.registration_timer = self.create_timer(period, self.process,
                                                     callback_group=MutuallyExclusiveCallbackGroup())
 
     def report(self, text):
@@ -585,6 +604,10 @@ class Mapper(Node):
     def process(self):
         started = time.monotonic()
         target_count = registration_count = 0
+        localizing = self.p['mode'] == 'localization'
+        scan_radius = self.p['localization_scan_radius'] if localizing else 20.0
+        result_timeout = (self.p['localization_result_timeout'] if localizing
+                          else self.p['validity_timeout'])
         with self.lock:
             if self.external_backend and (not self.backend_ready or not all(
                     publisher.get_subscription_count() for publisher in (
@@ -626,7 +649,7 @@ class Mapper(Node):
             for previous,frame_odom,frame_received in history:
                 difference = (stamp_ns-Time.from_msg(previous.header.stamp).nanoseconds)/1e9
                 if 0 <= difference <= self.p['scan_window']:
-                    xyz = filter_points(cloud_xyz(previous))
+                    xyz = filter_points(cloud_xyz(previous), max_range=scan_radius)
                     if not len(xyz):
                         continue
                     # Align scan packets using their own timestamped odometry.
@@ -642,7 +665,7 @@ class Mapper(Node):
             if (self.p['mode'] == 'localization' and self.last_accepted is not None and
                     source_received <= self.last_accepted):
                 raise ScanMatchUnavailable('No new contributing scan; previous geometry cannot renew acceptance')
-            input_points = filter_points(np.vstack(frames))
+            input_points = filter_points(np.vstack(frames), max_range=scan_radius)
             source = (bounded_cloud(input_points, self.p['localization_voxel_size'],
                                     self.p['localization_max_source_points'])
                       if self.p['mode'] == 'localization' else cloud(input_points, self.p['voxel_size']))
@@ -680,7 +703,7 @@ class Mapper(Node):
             if self.p['mode'] == 'localization':
                 # Cache indexed local targets and their GICP covariances.
                 # The full saved/display map is never cropped or overwritten.
-                targets = self.localization_target.get(guess[:3,3])
+                targets = self.localization_target.get(guess[:3,3], need_coarse=not seeded)
                 target_count = len(targets.fine.points)
                 if not seeded:
                     coarse_source = bounded_cloud(input_points, self.p['localization_coarse_voxel'],
@@ -697,7 +720,7 @@ class Mapper(Node):
                 result = align(source, targets.fine, matched,
                                correspondence=self.p['localization_correspondence'],
                                min_fitness=self.p['localization_min_fitness'],
-                               max_rmse=min(self.p['max_rmse'],self.p['localization_max_rmse']),
+                               max_rmse=self.p['localization_max_rmse'],
                                max_translation=(self.p['localization_max_translation'] if seeded else
                                                 self.p['localization_initial_max_translation']),
                                max_rotation=np.deg2rad(self.p['localization_max_rotation_degrees'] if seeded else
@@ -706,7 +729,7 @@ class Mapper(Node):
                                relative_fitness=1e-4, relative_rmse=1e-4)
                 require_match(result, 'Fine GICP ', diagnostics=(
                     f'limits fitness>={self.p["localization_min_fitness"]:.3f} '
-                    f'rmse<={min(self.p["max_rmse"], self.p["localization_max_rmse"]):.3f}m; '
+                    f'rmse<={self.p["localization_max_rmse"]:.3f}m; '
                     f'source_points={registration_count} target_points={target_count}; '
                     f'map_geometry={getattr(self, "map_metadata", {}).get("pc_geometry", "legacy/unspecified")}'))
                 matched,fitness,rmse = result.transform,result.fitness,result.rmse
@@ -739,12 +762,12 @@ class Mapper(Node):
                     raise ScanMatchUnavailable('Stationary mapping anchor overlap/residual rejected')
                 fitness, rmse = held.fitness, held.inlier_rmse
             age = (self.get_clock().now()-Time.from_msg(source_stamp)).nanoseconds/1e9
-            if (not 0 <= time.monotonic()-source_received <= self.p['validity_timeout'] or
-                    not -0.1 <= age <= self.p['validity_timeout']):
+            if (not 0 <= time.monotonic()-source_received <= result_timeout or
+                    not -0.1 <= age <= result_timeout):
                 raise ScanMatchUnavailable(
                     f'Registration result too old; processing_time={time.monotonic()-started:.3f}s '
                     f'source_age={time.monotonic()-source_received:.3f}s stamp_age={age:.3f}s '
-                    f'limit={self.p["validity_timeout"]:.3f}s '
+                    f'limit={result_timeout:.3f}s '
                     f'source_points={registration_count} target_points={target_count}')
             # Prepare every fallible map/grid/payload calculation before
             # committing pose or acceptance. A failed keyframe cannot move
@@ -778,16 +801,21 @@ class Mapper(Node):
                     if self.loop_worker is not None:
                         observation = MappingObservation(input_points, matched)
             age = (self.get_clock().now()-Time.from_msg(source_stamp)).nanoseconds/1e9
-            if (not 0 <= time.monotonic()-source_received <= self.p['validity_timeout'] or
-                    not -0.1 <= age <= self.p['validity_timeout']):
+            if (not 0 <= time.monotonic()-source_received <= result_timeout or
+                    not -0.1 <= age <= result_timeout):
                 raise ScanMatchUnavailable(
                     f'Registration result too old after output preparation; '
                     f'processing_time={time.monotonic()-started:.3f}s '
                     f'source_age={time.monotonic()-source_received:.3f}s stamp_age={age:.3f}s '
-                    f'limit={self.p["validity_timeout"]:.3f}s; no pose or map changes committed')
+                    f'limit={result_timeout:.3f}s; no pose or map changes committed')
             with self.lock:
                 if generation != self.generation:
                     return
+                # Carry measured motion after the matched source stamp into
+                # the new hold budget. A slow solve must not erase a turn or
+                # out-and-back motion that happened while it was computing.
+                next_budget = self.odom_budget.rebased(source_odom, Time.from_msg(source_stamp).nanoseconds)
+                next_budget.observe(odom_base, Time.from_msg(message.header.stamp).nanoseconds)
                 if update is not None:
                     self.mapping_store.commit(update)
                     self.grid.free.update(free_additions)
@@ -808,8 +836,7 @@ class Mapper(Node):
                                                       Time.from_msg(source_stamp).nanoseconds, fitness, rmse)
                 # Empty latest packets can shift the window reference, but
                 # cannot move the hold's time OR motion anchor forward.
-                self.odom_budget.reset(source_odom, Time.from_msg(source_stamp).nanoseconds)
-                self.odom_budget.observe(odom_base, Time.from_msg(message.header.stamp).nanoseconds)
+                self.odom_budget = next_budget
                 self.hold_exhausted = ''
                 self.registered_pub.publish(registered_message)
                 if self.external_backend:

@@ -26,6 +26,7 @@ from motion_profile import ARRIVAL_RADIUS
 from route_store import map_identity, validate_route
 from goal_frames import (GOAL_TF_WAIT_SECONDS, goal_frame,
                          odom_goal_to_map, validate_odom_goal_time)
+from corridor_boundary import BoundaryGrid,MASK_TOPIC
 
 
 class DispatchNotReady(ValueError):
@@ -101,6 +102,8 @@ class Operator(Node):
         self.pause_disable_future = None
         self.startup_status = 'startup status not received'
         self.grids = {}
+        self.corridor = None
+        self.corridor_error = '等待本地图通行带边界'
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer,self)
         self.action = None
@@ -124,6 +127,7 @@ class Operator(Node):
         self.route_results = self.create_publisher(String,'/navigation/route/result',10)
         self.create_subscription(String,'/navigation/route/command',self.on_route_command,10)
         if self.mode == 'navigation':
+            self.create_subscription(OccupancyGrid,MASK_TOPIC,self.on_corridor,retained)
             self.create_subscription(String,'/navigation/startup_status',
                 lambda msg: setattr(self,'startup_status',msg.data),retained)
             for topic in ('/map','/global_costmap/costmap','/local_costmap/costmap'):
@@ -197,6 +201,26 @@ class Operator(Node):
 
     def localized(self):
         return self.valid and self.valid_received is not None and time.monotonic()-self.valid_received < 0.5
+
+    def on_corridor(self,message):
+        try:
+            self.corridor = BoundaryGrid.from_message(message)
+            self.corridor_error = ''
+        except (ValueError,TypeError) as error:
+            self.corridor = None
+            self.corridor_error = str(error)
+
+    def validate_corridor_goal(self,message):
+        if self.corridor is None:
+            raise DispatchNotReady('通行带边界未就绪：'+self.corridor_error)
+        p = message.pose.position
+        if not self.corridor.contains([[p.x,p.y]])[0]:
+            raise ValueError('目标在已记录通行带之外；请把目标点放到白色通行带内')
+        q = message.pose.orientation
+        pose = pose_matrix([p.x,p.y,p.z],[q.x,q.y,q.z,q.w])
+        yaw = math.atan2(pose[1,0],pose[0,0])
+        if not self.corridor.footprint_allowed(p.x,p.y,yaw):
+            raise ValueError('目标的机身足迹超出已记录通行带；请将目标和朝向放到道路中间')
 
     def on_validity(self,message):
         self.valid, self.valid_received = message.data,time.monotonic()
@@ -768,6 +792,9 @@ class Operator(Node):
         if not all(math.isfinite(value) for value in xyz):
             info.update(x=None,y=None,z=None,status='invalid',message='目标坐标无效')
             return info
+        if self.corridor is not None and not self.corridor.contains([xyz[:2]])[0]:
+            info.update(status='outside',message='目标在已记录通行带外，不能导航进入地里')
+            return info
         sample = self.grids.get('/map')
         if sample is None:
             return info
@@ -1197,6 +1224,7 @@ class Operator(Node):
         self.report(f'Map goal sent to Nav2 action: waypoint #{waypoint[0]}')
 
     def validate_map_goal(self,message,require_free=True):
+        self.validate_corridor_goal(message)
         sample = self.grids.get('/map')
         if sample is None:
             raise ValueError('/map unavailable; wait for the saved map')
@@ -1214,6 +1242,7 @@ class Operator(Node):
         return value
 
     def validate_goal(self,message):
+        self.validate_corridor_goal(message)
         tf = self.buffer.lookup_transform('map','base_footprint',Time())
         age = (self.get_clock().now()-Time.from_msg(tf.header.stamp)).nanoseconds/1e9
         if not -0.1 <= age <= 0.5:

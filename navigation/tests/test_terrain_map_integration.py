@@ -14,6 +14,9 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from prepare_go2_map import prepare
+# These existing tests isolate geometry/terrain conversion, not navigation authority.
+from functools import partial
+prepare = partial(prepare, require_corridor=False)
 from prepare_map import apply, point_array, quaternion, rigid
 from terrain import load_terrain
 

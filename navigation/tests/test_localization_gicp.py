@@ -12,6 +12,7 @@ import time
 import unittest
 
 import numpy as np
+import yaml
 
 try:
     import open3d as o3d
@@ -20,6 +21,7 @@ except ImportError:
 
 
 ROOT = Path(__file__).resolve().parents[1]/'original_go2/go2_3d'
+POLICY = yaml.safe_load((ROOT/'gicp.yaml').read_text())['go2_gicp']['ros__parameters']
 
 
 def _load(name, filename):
@@ -107,21 +109,29 @@ class NativeLocalizationGICP(unittest.TestCase):
                     guess = actual @ pose([.5, 0., 0.], yaw=15.)
                     # The production mapper builds this index from its
                     # already voxelized localization map, not the raw PCD.
-                    map_input = np.asarray(registration.cloud(full_map, .15).points)
-                    target = target_module.LocalizationTarget(map_input)
+                    map_input = np.asarray(registration.cloud(full_map, POLICY['localization_voxel_size']).points)
+                    target = target_module.LocalizationTarget(map_input,
+                        radius=POLICY['localization_submap_radius'],
+                        coarse_voxel=POLICY['localization_coarse_voxel'],
+                        fine_voxel=POLICY['localization_voxel_size'],
+                        fine_limit=POLICY['localization_max_target_points'])
                     pair = target.get(guess[:3, 3])
                     cold_elapsed = time.perf_counter()-started
                     solve_started = time.perf_counter()
                     coarse_source = target_module.bounded_cloud(scan, .30, 3000)
                     coarse = registration.align(coarse_source, pair.coarse, guess,
                         correspondence=1.2, min_fitness=.20, max_rmse=.60,
-                        max_translation=3., max_rotation=np.deg2rad(90.), iterations=20,
+                        max_translation=3., max_rotation=np.deg2rad(90.),
+                        iterations=POLICY['localization_coarse_iterations'],
                         relative_fitness=1e-4, relative_rmse=1e-4)
                     self.assertTrue(coarse.accepted, coarse.reason)
-                    fine_source = target_module.bounded_cloud(scan, .15, 6000)
+                    fine_source = target_module.bounded_cloud(scan, POLICY['localization_voxel_size'],
+                                                             POLICY['localization_max_source_points'])
                     fine = registration.align(fine_source, pair.fine, coarse.transform,
-                        correspondence=.70, min_fitness=.20, max_rmse=.20,
-                        max_translation=3., max_rotation=np.deg2rad(90.), iterations=20,
+                        correspondence=POLICY['localization_correspondence'],
+                        min_fitness=POLICY['localization_min_fitness'], max_rmse=POLICY['localization_max_rmse'],
+                        max_translation=3., max_rotation=np.deg2rad(90.),
+                        iterations=POLICY['localization_fine_iterations'],
                         innovation_guess=guess, relative_fitness=1e-4, relative_rmse=1e-4)
                     self.assertTrue(fine.accepted, fine.reason)
                     error = np.linalg.inv(actual) @ fine.transform
@@ -135,9 +145,9 @@ class NativeLocalizationGICP(unittest.TestCase):
                     self.assertEqual(target.cache_misses, 1)
                     np.testing.assert_array_equal(full_map, preserved)
                     self.assertLessEqual(len(coarse_source.points), 3000)
-                    self.assertLessEqual(len(fine_source.points), 6000)
+                    self.assertLessEqual(len(fine_source.points), POLICY['localization_max_source_points'])
                     self.assertLessEqual(len(pair.coarse.points), 8000)
-                    self.assertLessEqual(len(pair.fine.points), 20000)
+                    self.assertLessEqual(len(pair.fine.points), POLICY['localization_max_target_points'])
                     print(f'Open3D {o3d.__version__} {name}/{frame_name}: '
                           f'cold={cold_elapsed:.3f}s solve={solve_elapsed:.3f}s '
                           f'error={distance:.4f}m/{angle:.3f}deg '

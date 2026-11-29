@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'navigation'))
 sys.path.insert(0, str(ROOT / 'noetic'))
 from prepare_go2_map import accumulate_voxels, prepare, voxel_ground
+# These existing tests isolate geometry/terrain conversion, not navigation authority.
+from functools import partial
+prepare = partial(prepare, require_corridor=False)
 from prepare_map import apply, point_array, rigid
 from terrain import GroundWithRoadReference, TerrainModel, load_terrain
 from live_ground import ground_candidates, grounded_components

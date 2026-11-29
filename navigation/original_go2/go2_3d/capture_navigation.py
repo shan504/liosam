@@ -268,10 +268,12 @@ class ContextCapture:
         'go2_3d/gicp.yaml', 'go2_3d/gicp_dense.yaml', 'go2_3d/navigation_grid.yaml',
         'go2_3d/navigation_filter.yaml', 'go2_3d/navigate.xml', 'go2_3d/motion_profile.py',
         'go2_3d/live_ground.py', 'go2_3d/terrain.py',
+        'go2_3d/corridor_boundary.py', 'go2_3d/corridor_motion_guard.py', 'go2_3d/control_bridge.py',
         'Dockerfile', 'requirements-validation.txt')
     GENERATED_FILES = (
         'runtime/config/nav2_3d.yaml', 'runtime/config/go2_edu.urdf',
-        'runtime/navigation_map/nav.yaml', 'runtime/navigation_map/metadata.yaml')
+        'runtime/navigation_map/nav.yaml', 'runtime/navigation_map/metadata.yaml',
+        'runtime/navigation_map/corridor_keepout.yaml')
 
     def __init__(self, project, session):
         self.project, self.session = Path(project).resolve(), Path(session).resolve()

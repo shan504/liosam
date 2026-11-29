@@ -8,6 +8,7 @@ from ament_index_python.packages import get_package_share_directory, get_package
 def check():
     plugins = (
         ('nav2_costmap_2d', 'costmap_plugins.xml', 'nav2_costmap_2d::DenoiseLayer'),
+        ('nav2_costmap_2d', 'costmap_plugins.xml', 'nav2_costmap_2d::KeepoutFilter'),
         ('nav2_controller', 'plugins.xml', 'nav2_controller::PoseProgressChecker'),
         ('nav2_rotation_shim_controller', 'nav2_rotation_shim_controller.xml',
          'nav2_rotation_shim_controller::RotationShimController'),

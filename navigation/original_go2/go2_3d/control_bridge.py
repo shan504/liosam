@@ -14,6 +14,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profi
 from rcl_interfaces.msg import ParameterDescriptor
 from go2_edu_dds_bridge import Go2EduBridge
 from motion_profile import LINEAR_SPEED, YAW_SPEED
+from corridor_motion_guard import MotionCorridorGuard, bounded_command, load_footprint
 import signal
 
 
@@ -31,7 +32,7 @@ class LocalizedBridge(Go2EduBridge):
         # Keep counters and one sample, rather than an unbounded command log.
         self.cmd_received = self.cmd_nonzero = self.cmd_gate_accepted = 0
         self.cmd_dropped = dict.fromkeys(('motion_not_allowed','motion_disabled',
-            'localization_invalid_or_stale','odometry_or_cloud_stale','nonfinite'),0)
+            'localization_invalid_or_stale','odometry_or_cloud_stale','corridor_boundary','nonfinite'),0)
         self.last_raw_cmd = None
         super().__init__()
         # Override only the 3D route's envelope. The standalone EDU patch keeps
@@ -47,6 +48,23 @@ class LocalizedBridge(Go2EduBridge):
         self.create_subscription(Response, '/api/sport/response', self.on_response, qos_profile_sensor_data)
         retained = QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE,
                               durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.corridor = None
+        if self.motion_allowed:
+            from nav_msgs.msg import OccupancyGrid
+            from nav2_msgs.msg import CostmapFilterInfo
+            from rclpy.time import Time
+            import tf2_ros
+            self.corridor = MotionCorridorGuard(load_footprint('/runtime/config/nav2_3d.yaml'),
+                                               horizon=max(.6, self.gate.timeout))
+            self.corridor_tf = tf2_ros.Buffer()
+            self.corridor_listener = tf2_ros.TransformListener(self.corridor_tf, self)
+            self.corridor_latest = Time()
+            self.corridor_tf_errors = (tf2_ros.LookupException, tf2_ros.ConnectivityException,
+                                       tf2_ros.ExtrapolationException)
+            self.create_subscription(OccupancyGrid, MotionCorridorGuard.MASK_TOPIC,
+                                     self.on_corridor_mask, retained)
+            self.create_subscription(CostmapFilterInfo, '/navigation/corridor_filter_info',
+                                     self.corridor.accept_info, retained)
         self.motion_status = self.create_publisher(String, '/control/status', retained)
         self.create_timer(0.5, self.publish_motion_status)
         self.get_logger().info(f'3D navigation limits: linear={self.gate.max_linear}m/s yaw={self.gate.max_yaw}rad/s')
@@ -57,6 +75,35 @@ class LocalizedBridge(Go2EduBridge):
 
     def on_localization_state(self, message):
         self.localization_state, self.localization_state_received = message.data, time.monotonic()
+
+    def on_corridor_mask(self, message):
+        from corridor_boundary import BoundaryGrid
+        try:
+            self.corridor.grid = BoundaryGrid.from_message(message)
+        except (ValueError, TypeError, KeyError) as error:
+            self.corridor.grid = None
+            self.corridor.reason = 'corridor_invalid_mask: ' + str(error)
+            self.get_logger().error(self.corridor.reason, throttle_duration_sec=3.)
+
+    def corridor_command_allowed(self, command):
+        if self.corridor is None:
+            return not self.motion_allowed
+        if not any(abs(v) > 1e-9 for v in command):
+            return True
+        pose, age = None, float('inf')
+        try:
+            transform = self.corridor_tf.lookup_transform('map', 'base_footprint', self.corridor_latest)
+            t, q = transform.transform.translation, transform.transform.rotation
+            if not .99 <= math.hypot(q.x, q.y, q.z, q.w) <= 1.01:
+                raise ValueError('Invalid footprint quaternion')
+            yaw = math.atan2(2. * (q.w*q.z + q.x*q.y), 1. - 2. * (q.y*q.y + q.z*q.z))
+            pose = (t.x, t.y, yaw)
+            stamp = transform.header.stamp.sec*1_000_000_000 + transform.header.stamp.nanosec
+            age = (self.get_clock().now().nanoseconds-stamp)/1e9
+        except self.corridor_tf_errors + (ValueError,):
+            pass
+        return self.corridor.check(pose, bounded_command(command, self.gate.max_linear,
+                                                         self.gate.max_yaw), age)
 
     def motion_inputs_fresh(self, now):
         return (self.motion_allowed and self.localization_valid and
@@ -85,6 +132,8 @@ class LocalizedBridge(Go2EduBridge):
         elif not all(t is not None and 0 <= now-t < 1.0
                      for t in (self.odom_received,self.cloud_received)):
             reason = 'odometry_or_cloud_stale'
+        elif not self.corridor_command_allowed(command):
+            reason = 'corridor_boundary'
         else:
             reason = None
         # Commands arriving during a localization/sensor outage are discarded,
@@ -94,6 +143,13 @@ class LocalizedBridge(Go2EduBridge):
             super().on_cmd(message)
         else:
             self.cmd_dropped[reason] += 1
+            if reason == 'corridor_boundary':
+                # Never keep forwarding an earlier accepted command after a
+                # fresh command or updated localization crosses the boundary.
+                action, _ = self.gate.poll(now, False)
+                self.gate.command = self.gate.received_at = None
+                if action == 'stop':
+                    self.send_stop()
 
     def remember_request(self, request_id, api_id):
         self.own_requests[request_id] = api_id
@@ -153,6 +209,8 @@ class LocalizedBridge(Go2EduBridge):
                 f'Stop_requests={self.stop_requests}')
         text += (f'; latest_state_age={age(self.localization_state_received):.2f}s '
                  f'latest_mapper_{self.localization_state}')
+        if self.corridor is not None:
+            text += '; corridor=' + self.corridor.reason
         # Receipt ages above are not acquisition/header ages. Keep both plus
         # raw/converted stamps so clock bias cannot masquerade as stale data.
         text += '; sensor_clock='+json.dumps(self.clock_map.status(), separators=(',', ':'))
@@ -175,6 +233,8 @@ class LocalizedBridge(Go2EduBridge):
     def control_tick(self):
         now = time.monotonic()
         valid = self.motion_inputs_fresh(now)
+        if valid and self.gate.command is not None:
+            valid = self.corridor_command_allowed(self.gate.command)
         if not valid:
             action, _ = self.gate.poll(now, False)
             self.gate.command = self.gate.received_at = None

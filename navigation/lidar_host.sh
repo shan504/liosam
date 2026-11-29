@@ -14,8 +14,10 @@ flock -n 9 || { echo "请在原窗口停止上一轮建图或导航，然后重�
 if pgrep -af '(^|/)livox_ros_driver2_node([[:space:]]|$)'; then
     echo "已有 Livox 驱动正在使用雷达，请在原启动窗口结束它。" >&2; exit 1
 fi
-livox_share=$(rospack find livox_ros_driver2)
-pair=$(/usr/bin/python3 - "$livox_share/config/MID360s_config.json" <<'PY'
+driver_config=$(roslaunch --dump-params livox_ros_driver2 msg_MID360s.launch | \
+    /usr/bin/python3 "$here/driver_geometry.py" --launch-config-path)
+/usr/bin/python3 "$here/driver_geometry.py" "$driver_config" --output "$dir/driver_geometry.json"
+pair=$(/usr/bin/python3 - "$driver_config" <<'PY'
 import ipaddress, json, sys
 with open(sys.argv[1]) as f:
     config=json.load(f)

@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'navigation'))
 sys.path.insert(0, str(ROOT / 'noetic'))
 from prepare_go2_map import prepare
+# These existing tests isolate geometry/terrain conversion, not navigation authority.
+from functools import partial
+prepare = partial(prepare, require_corridor=False)
 from prepare_map import apply, point_array, quaternion, rigid
 from save_navigation_dense import export_dense
 from surveyed_corridor import POLICY, make_document

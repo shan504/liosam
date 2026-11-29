@@ -70,6 +70,13 @@ class ReplayContractTests(unittest.TestCase):
             self.assertNotIn(forbidden,launch)
         self.assertIn("'use_sim_time':True",launch)
         self.assertIn("'use_sim_time':'true'",launch)
+        # Offline readiness now has the same hard-corridor inputs as live
+        # navigation; omitting either server would wait forever on replay.
+        for required in ('corridor_mask_server','corridor_filter_info_server',
+                         '/navigation/corridor_mask','/navigation/corridor_filter_info',
+                         '/runtime/navigation_map/corridor_keepout.yaml'):
+            self.assertIn(required,launch)
+        self.assertIn("'node_names':['map_server','corridor_mask_server','corridor_filter_info_server']",launch)
 
 
 if __name__=='__main__':unittest.main()

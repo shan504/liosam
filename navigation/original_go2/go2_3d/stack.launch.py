@@ -122,8 +122,18 @@ def generate_launch_description():
              condition=navigation,arguments=[str(root/'go2_3d/nav2_ready.py')]),
         Node(package='nav2_map_server',executable='map_server',name='map_server',output='screen',
              condition=navigation,parameters=[params,{'yaml_filename':'/runtime/navigation_map/nav.yaml','use_sim_time':False}]),
+        Node(package='nav2_map_server',executable='map_server',name='corridor_mask_server',output='screen',
+             condition=navigation,parameters=[{'yaml_filename':'/runtime/navigation_map/corridor_keepout.yaml',
+                 'topic_name':'/navigation/corridor_mask','frame_id':'map','use_sim_time':False}]),
+        Node(package='nav2_map_server',executable='costmap_filter_info_server',
+             name='corridor_filter_info_server',output='screen',condition=navigation,
+             parameters=[{'filter_info_topic':'/navigation/corridor_filter_info',
+                 'mask_topic':'/navigation/corridor_mask','type':0,'base':0.0,'multiplier':1.0,
+                 'use_sim_time':False}]),
         Node(package='nav2_lifecycle_manager',executable='lifecycle_manager',name='lifecycle_manager_map',
-             condition=navigation,parameters=[{'autostart':True,'node_names':['map_server'],'use_sim_time':False}]),
+             condition=navigation,parameters=[{'autostart':True,
+                 'node_names':['map_server','corridor_mask_server','corridor_filter_info_server'],
+                 'use_sim_time':False}]),
         # Humble's bt_navigator subscribes to goal_pose and forwards it directly
         # to its action. Isolate this shortcut so only Operator handles clicks.
         GroupAction(condition=navigation,actions=[

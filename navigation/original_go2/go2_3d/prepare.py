@@ -11,6 +11,7 @@ from motion_profile import (configure_navigation, LINEAR_SPEED, TRACKING_YAW_SPE
                             PATH_TURN_SPEED, YAW_ACCELERATION, ANGULAR_SAMPLES,
                             OSCILLATION_RESET_TIME)
 from navigation_grid import current_settings, prepare as prepare_navigation_grid
+from corridor_boundary import INFO_TOPIC, validate_boundary
 sys.path.insert(0, '/opt/go2_project/patches/dds')
 from prepare import prepare as legacy_prepare
 
@@ -53,6 +54,11 @@ def main(mode='mapping'):
         params['publish_frequency'] = 2.0 if key == 'local_costmap' else 1.0
         # Set explicit plugins rather than depending on a particular SDK preset.
         params['plugins'] = (['static_layer'] if key == 'global_costmap' else []) + ['obstacle_layer','denoise_layer','inflation_layer']
+        # Humble applies filters AFTER plugin updates. Thus obstacle clearing,
+        # footprint clearing and denoising cannot erase the surveyed boundary.
+        params['filters'] = ['corridor_keepout']
+        params['corridor_keepout'] = {'plugin':'nav2_costmap_2d::KeepoutFilter',
+                                      'enabled':True,'filter_info_topic':INFO_TOPIC}
         params['denoise_layer'] = {'plugin':'nav2_costmap_2d::DenoiseLayer',
                                   'enabled':True, **settings()}
         params['static_layer'] = {'plugin':'nav2_costmap_2d::StaticLayer', 'map_subscribe_transient_local':True}
@@ -111,6 +117,12 @@ def main(mode='mapping'):
           '本体位姿驱动 TF，保留足迹碰撞检查；无有效轨迹时打印拒绝原因。')
     if mode in ('localization', 'navigation'):
         prepare_navigation_grid('/maps', '/runtime/navigation_map')
+        if mode == 'navigation':
+            # The old standalone flat-map route has no implicit authority to
+            # leave a surveyed road. The supported shared navigation/start.sh
+            # creates these assets from the full saved recording first.
+            runtime=Path('/runtime/navigation_map')
+            validate_boundary(runtime,yaml.safe_load((runtime/'metadata.yaml').read_text()))
 
 
 if __name__ == '__main__':

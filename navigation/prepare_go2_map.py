@@ -26,7 +26,7 @@ sys.path.insert(0, str(GO2))
 from surveyed_corridor import index_from_document, read_document
 from corridor_reference import trajectory_reference
 from denoise import clean_directory
-from geometry import ObservedGrid
+from geometry import ObservedGrid, quaternion_from_matrix
 from ground import floor_and_obstacles
 from map_library import map_name, validate_bundle
 from map_start import validate_start_pose
@@ -34,6 +34,7 @@ from mapping_store import _keys
 from navigation_grid import current_settings
 from terrain import build_terrain, load_terrain, GroundWithRoadReference, TerrainModel
 from live_ground import ground_candidates, grounded_components
+from corridor_boundary import (export_boundary, validate_boundary, polygon_cells, PADDED_FOOTPRINT)
 
 
 class Progress:
@@ -57,9 +58,9 @@ def cache_key(version, inputs):
     # The container always sees /map_source. Include actual per-version input
     # identities and the original grid policy used to generate the cached map.
     for path in [Path(__file__), HERE / 'prepare_map.py', HERE / 'corridor_reference.py',
-                 NOETIC / 'surveyed_corridor.py',
+                 NOETIC / 'surveyed_corridor.py', NOETIC / 'corridor_export.py',
                  *[GO2 / p for p in ('geometry.py', 'grid_io.py', 'ground.py', 'terrain.py', 'live_ground.py', 'denoise.py',
-                                     'free_space.py', 'navigation_grid.py',
+                                     'free_space.py', 'navigation_grid.py', 'corridor_boundary.py',
                                      'navigation_grid.yaml', 'navigation_filter.yaml', 'map_start.py',
                                      'mapping_store.py', 'gicp_dense.yaml')]]:
         digest.update(path.read_bytes())
@@ -293,7 +294,63 @@ def survey_contract(version, manifest):
     return document, names
 
 
-def trace_archive(version, dest, manifest, files):
+def recorded_body_cells(keyframes, scans, survey, ground, mount, resolution):
+    """Measured body sweeps close start/end caps, never an arbitrary escape disk.
+
+    The forward survey begins ahead of the first moving body. Its already
+    occupied footprint and the actually recorded path to that first strip are
+    evidence too. Reuse the saved corridor's outage/jump/reverse checks, and
+    never connect separate path pieces across missing tracking history.
+    """
+    from corridor_export import continuous_paths
+    paths = [[ground @ np.asarray(event['body_pose']) for event in path]
+             for path in survey.get('paths', [[event] for event in survey['poses']])]
+    events = [dict(event, body_pose=(ground @ np.asarray(event['body_pose'])).tolist())
+              for event in survey['poses']]
+    poses = {stamp: [*pose[:3,3], *quaternion_from_matrix(pose)]
+             for stamp,pose in keyframes.items()}
+    inverse_mount = np.linalg.inv(mount)
+    def body_event(stamp):
+        return dict(stamp_ns=stamp, anchor_stamp_ns=stamp,
+                    body_pose=(keyframes[stamp] @ inverse_mount).tolist())
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('CREATE TABLE scans(stamp INTEGER PRIMARY KEY,anchor INTEGER NOT NULL)')
+        db.executemany('INSERT INTO scans VALUES (?,?)',scans)
+        endpoints = []
+        if min(poses) < events[0]['stamp_ns']:
+            endpoints.append([body_event(min(poses)),events[0]])
+        if max(poses) > events[-1]['stamp_ns']:
+            endpoints.append([events[-1],body_event(max(poses))])
+        for pair in endpoints:
+            for path in continuous_paths(db, poses, pair, np.eye(4), mount):
+                paths.append([np.asarray(event['body_pose']) for event in path])
+    cells = set()
+    for path in paths:
+        if not path:
+            continue
+        samples = [path[0]]
+        for first,last in zip(path,path[1:]):
+            a,b = math.atan2(first[1,0],first[0,0]),math.atan2(last[1,0],last[0,0])
+            turn = math.atan2(math.sin(b-a),math.cos(b-a))
+            count = max(1,math.ceil(np.linalg.norm(last[:2,3]-first[:2,3])/(resolution*.25)),
+                        math.ceil(abs(turn)/math.radians(.5)))
+            for step in range(1,count+1):
+                fraction = step/count
+                yaw = a+turn*fraction
+                pose = np.eye(4)
+                pose[:2,:2] = [[math.cos(yaw),-math.sin(yaw)],
+                               [math.sin(yaw),math.cos(yaw)]]
+                pose[:3,3] = first[:3,3] + fraction*(last[:3,3]-first[:3,3])
+                samples.append(pose)
+        for pose in samples:
+            yaw = math.atan2(pose[1,0],pose[0,0])
+            c,s = math.cos(yaw),math.sin(yaw)
+            polygon = PADDED_FOOTPRINT @ np.array([[c,s],[-s,c]]) + pose[:2,3]
+            cells.update(map(tuple,polygon_cells(polygon,resolution)))
+    return cells
+
+
+def trace_archive(version, dest, manifest, files, require_corridor=True):
     source = manifest['dense']['frame_id'].strip('/')
     ground, mount, sensor = transforms(version, source)
     survey, _ = survey_contract(version, manifest)
@@ -351,12 +408,16 @@ def trace_archive(version, dest, manifest, files):
             surveyed_free.update(map(tuple, cells))
     if continuous and not surveyed_free:
         raise ValueError('本地图没有有效的前进通行带记录，不能生成连续通行栅格；请检查建图前进计数')
+    if require_corridor and not surveyed_free:
+        raise ValueError('本地图没有人工确认通行带；严格道路导航不会切换成全地图导航。请使用记录过通行带的地图。')
     n = len(raw)
+    scan_chronology = []
     n_scans = first = exact = 0
     progress = Progress('恢复实测通行区域（扫描帧）', manifest['dense']['scans'])
     with (version / files[1]).open(newline='') as stream:
         for row in csv.DictReader(stream):
             stamp, anchor = int(row['stamp_ns']), int(row['anchor_stamp_ns'])
+            scan_chronology.append((stamp, anchor))
             offset, count = int(row['first_point_index']), int(row['point_count'])
             if (offset != first or count < 0 or (count == 0 and survey is None)
                     or offset + count > n or anchor not in keyframes):
@@ -375,6 +436,9 @@ def trace_archive(version, dest, manifest, files):
     if first != n or n_scans != manifest['dense']['scans']:
         raise ValueError('逐帧索引数量与地图不符')
 
+    body_cells = (recorded_body_cells(keyframes, scan_chronology, survey, ground, mount, grid.resolution)
+                  if require_corridor else set())
+    allowed_cells = surveyed_free | body_cells
     dense = yaml.safe_load((GO2 / 'gicp_dense.yaml').read_text())['go2_gicp']['ros__parameters']
     voxel = float(dense['map_voxel_size'])
     if not np.isfinite(voxel) or voxel <= 0.:
@@ -421,10 +485,11 @@ def trace_archive(version, dest, manifest, files):
                 print('保留人工确认的连续通行带；道路高度仅补充实测地面尚无支持的已记录通行区。',
                       file=sys.stderr, flush=True)
             export_grid(classification_chunks(raw, ground), grid, dest, policy,
-                        dict(model, _terrain=terrain), surveyed_free=surveyed_free)
+                        dict(model, _terrain=terrain), surveyed_free=(allowed_cells if require_corridor else surveyed_free))
             retained = write_voxel_map(db, dest/'map.pcd', voxel)
     print('正在按原规则去除导航栅格孤立噪点……', file=sys.stderr, flush=True)
     report = clean_directory(dest, free_support=lambda xy: observed_free_support(grid, xy))
+    boundary = export_boundary(dest, allowed_cells, body_cells=body_cells) if require_corridor else None
     name = map_name(manifest.get('name', Path(files[0]).stem))
     metadata = dict(frame_id='map', map_type='lio_sam', point_count=retained, source_point_count=n,
                     pc_geometry=geometry_kind,
@@ -435,6 +500,8 @@ def trace_archive(version, dest, manifest, files):
                     body_from_lidar=mount.tolist(), sensor_frame=sensor, source_frame=source,
                     parameters=dict(policy, map_name=name, floor_z=0., map_voxel_size=voxel), free_area_version=2,
                     exact_origin_scans=exact, scans=n_scans, navigation_denoise=report)
+    if boundary is not None:
+        metadata['corridor_boundary'] = boundary
     if road_metadata is not None:
         metadata['road_reference_model'] = road_metadata
     if survey is not None:
@@ -448,7 +515,7 @@ def trace_archive(version, dest, manifest, files):
     print(f'原始回波 {n}，定位地图 {retained} 个体素（{voxel:g} m）', file=sys.stderr, flush=True)
 
 
-def prepare(version, cache):
+def prepare(version, cache, require_corridor=True):
     version = Path(version).resolve(strict=True)
     cache = Path(cache).resolve()
     if version == cache or version in cache.parents:
@@ -461,6 +528,9 @@ def prepare(version, cache):
     key = cache_key(version, files + survey_files + ['manifest.json', 'live/reference_transforms.json',
                                       'live/body_from_lidar.json', 'calibration/floor.json',
                                       'calibration/body_from_lidar.json'])
+    # Keep explicit geometry-only offline work separate from executable navigation caches.
+    if not require_corridor:
+        key += '-geometry-only'
     cache.mkdir(parents=True, exist_ok=True)
     output = cache / key
     with (cache / '.prepare.lock').open('a') as lock:
@@ -468,6 +538,8 @@ def prepare(version, cache):
         if output.exists():
             validate_bundle(output)
             metadata = yaml.safe_load((output/'metadata.yaml').read_text())
+            if require_corridor:
+                validate_boundary(output, metadata)
             if load_terrain(output, metadata) is None:
                 raise ValueError(f'导航缓存缺少局部地形模型: {output}')
             if not (output / 'observed_free.npz').is_file():
@@ -487,9 +559,11 @@ def prepare(version, cache):
         with tempfile.TemporaryDirectory(dir=cache, prefix='.preparing-go2-') as tmp:
             stage = Path(tmp) / 'ready'
             stage.mkdir()
-            trace_archive(version, stage, manifest, files)
+            trace_archive(version, stage, manifest, files, require_corridor=require_corridor)
             validate_bundle(stage)
             load_terrain(stage, yaml.safe_load((stage/'metadata.yaml').read_text()))
+            if require_corridor:
+                validate_boundary(stage, yaml.safe_load((stage/'metadata.yaml').read_text()))
             stage.rename(output)
     return output
 

@@ -16,6 +16,7 @@ import numpy as np
 GO2 = Path(__file__).resolve().parents[1] / 'original_go2/go2_3d'
 sys.path.insert(0, str(GO2))
 from geometry import pose_matrix, grid_cell, quaternion_from_matrix
+from corridor_boundary import BoundaryGrid
 from goal_frames import (GOAL_TF_WAIT_SECONDS, goal_frame, odom_goal_to_map,
                          validate_odom_goal_time)
 
@@ -112,7 +113,9 @@ class GoalQueue(unittest.TestCase):
         path=GO2/'operator_bridge.py'
         body=next(n for n in ast.parse(path.read_text()).body
                   if isinstance(n,ast.ClassDef) and n.name=='Operator')
-        exec(compile(ast.Module(body=[body],type_ignores=[]),str(path),'exec'),namespace)
+        dispatch=next(n for n in ast.parse(path.read_text()).body
+                      if isinstance(n,ast.ClassDef) and n.name=='DispatchNotReady')
+        exec(compile(ast.Module(body=[dispatch,body],type_ignores=[]),str(path),'exec'),namespace)
         self.op=namespace['Operator'].__new__(namespace['Operator'])
         op=self.op
         op.action=object()
@@ -149,6 +152,9 @@ class GoalQueue(unittest.TestCase):
         grid=NS(header=NS(frame_id='map'),info=NS(resolution=1.,width=100,height=100,
             origin=NS(position=NS(x=-50.,y=-50.,z=0.),orientation=quaternion(0.))),data=[0]*10000)
         op.grids={'/map':(grid,self.clock.mono)}
+        op.corridor=BoundaryGrid(np.ones((100,100),dtype=bool),1.,[-50.,-50.])
+        op.corridor_error=''
+        op.on_corridor.__globals__['BoundaryGrid']=BoundaryGrid
 
     def test_odom_queues_map_pose_and_never_enables_new_route(self):
         self.op.on_goal(goal())
@@ -221,7 +227,7 @@ class GoalQueue(unittest.TestCase):
         self.tf=transform(x=1000.)
         self.op.on_goal(goal())
         self.assertFalse(self.op.waypoints)
-        self.assertIn('outside grid',self.reports[-1])
+        self.assertIn('通行带之外',self.reports[-1])
         self.tf=transform()
         grid=self.op.grids['/map'][0]
         grid.data[50*100+59]=100  # transformed target (9,0)

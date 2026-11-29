@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]/'original_go2/go2_3d'
 sys.path.insert(0, str(ROOT))
@@ -198,6 +199,50 @@ class NavigationTF(unittest.TestCase):
                 self.assertEqual(n.last_accepted, accepted)
                 np.testing.assert_array_equal(n.correction, correction)
                 self.assertFalse(n.localization_readiness()[0])
+
+    def test_patrol_hold_bridges_short_misses_without_refreshing_acceptance(self):
+        policy = yaml.safe_load((ROOT/'gicp.yaml').read_text())['go2_gicp']['ros__parameters']
+        n = self.node
+        n.p.update({key: value for key, value in policy.items() if key in n.p})
+        self.prime(np.eye(4))
+        n.last_accepted = 496.  # Four seconds since a real accepted scan.
+        n.last_failure = 'Registration result too old'
+        body = pose_matrix([1.2, 0., 0.], [0., 0., math.sin(math.pi/4), math.cos(math.pi/4)])
+        n.receive_navigation_odometry(odometry(self.now-10_000_000, body))
+        valid, state, detail = n.localization_readiness()
+        self.assertTrue(valid, detail)
+        self.assertEqual(state, 'odometry_hold')
+        self.assertEqual(n.last_accepted, 496.)
+        # Going back to the accepted pose cannot replenish travelled distance.
+        n.receive_navigation_odometry(odometry(self.now-1_000_000, np.eye(4)))
+        valid, state, detail = n.localization_readiness()
+        self.assertFalse(valid, detail)
+        self.assertEqual(state, 'odometry_distance_limit')
+        self.assertEqual(n.last_accepted, 496.)
+
+    def test_patrol_hold_does_not_keep_missing_live_inputs_or_expired_match_valid(self):
+        policy = yaml.safe_load((ROOT/'gicp.yaml').read_text())['go2_gicp']['ros__parameters']
+        for fault in ['time', 'cloud', 'odometry', 'rotation']:
+            with self.subTest(fault=fault):
+                self.reset_node()
+                n = self.node
+                n.p.update({key:value for key,value in policy.items() if key in n.p})
+                self.prime(np.eye(4))
+                n.last_accepted = 494.9 if fault == 'time' else 496.
+                if fault == 'cloud':
+                    n.latest = (*n.latest[:2], 498.)
+                age = 400_000_000 if fault == 'odometry' else 10_000_000
+                angle = math.radians(121.) if fault == 'rotation' else 0.
+                body = pose_matrix([0., 0., 0.], [0., 0., math.sin(angle/2), math.cos(angle/2)])
+                if fault == 'odometry':
+                    stale = transform_message()
+                    stale.header = header(self.now-age)
+                    n.buffer.set_transform(stale, 'test')
+                n.receive_navigation_odometry(odometry(self.now-age, body))
+                valid, state, _ = n.localization_readiness()
+                self.assertFalse(valid)
+                self.assertEqual(state, dict(time='registration_timeout', cloud='cloud_timeout',
+                                             odometry='odometry_timeout', rotation='odometry_angle_limit')[fault])
 
     def test_decimates_repeats_and_never_restamps_old_measurements(self):
         n = self.node

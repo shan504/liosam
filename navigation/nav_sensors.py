@@ -20,6 +20,8 @@ from mount_setup import urdf_mount
 from native_cloud import calibration, compose_rotation, interpolate, place, same_mount
 from native_odom import read_sample, validated
 from native_sensor_clock import SensorClock
+from driver_geometry import archive_contract, read_contract
+from sensor_geometry import SELF_HALF_EXTENT_M, filter_lidar_self, lidar_xyz, sector_counts
 
 RAW_ODOM = '/utlidar/robot_odom'
 SCAN_FRAME = 'go2_nav_scan'
@@ -121,6 +123,7 @@ def main():
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data as sensor_qos
     from sensor_msgs.msg import LaserScan, PointCloud2, PointField
+    from std_msgs.msg import String
     from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -145,6 +148,8 @@ def main():
     if not .05 <= body_height <= .65 or len(band) != 2 or not 0. <= band[0] < band[1] <= 2.:
         parser.error('地图中站立机身高度或障碍物高度带无效，请核对保存时的地面与外参')
     sensor_frame, mount, mount_path = mount_config(args.map_dir, args.mount)
+    driver = read_contract(args.scan_dir / 'driver_geometry.json')
+    archived_driver = archive_contract(args.map_dir)
     publish_mount = not args.go2_cloud or needs_mount_tf(args.robot_urdf, sensor_frame, mount)
     file = args.scan_dir / 'scan.bin'
 
@@ -162,6 +167,13 @@ def main():
             self.odom = self.create_publisher(Odometry, '/odom', 10)
             self.cloud_topic = '/point_cloud2' if args.go2_cloud else '/navigation/cloud'
             self.cloud = self.create_publisher(PointCloud2, self.cloud_topic, sensor_qos)
+            self.status = self.create_publisher(String, '/navigation/sensor_status', 1)
+            self.diagnostics = dict(state='waiting_for_input', physical_sensor_frame=sensor_frame,
+                output_frame='base_link' if args.go2_cloud else sensor_frame,
+                body_from_lidar=mount.tolist(), mount_file=str(mount_path),
+                driver=driver, archived_driver=archived_driver,
+                self_filter_half_extent_m=SELF_HALF_EXTENT_M,
+                sector_range_m=[.5, 3.], body_axis_convention='+X front, +Y left, +Z up')
             if not args.go2_cloud:
                 self.obstacles = self.create_publisher(PointCloud2, '/navigation/obstacles', 5)
                 self.scan = self.create_publisher(LaserScan, '/navigation/scan', sensor_qos)
@@ -181,7 +193,17 @@ def main():
             self.create_subscription(Odometry, RAW_ODOM, self.receive_odom, sensor_qos)
             self.create_timer(.5, self.check_publishers)
             self.create_timer(.025, self.publish_scan)
+            self.create_timer(1., self.report)
             self.get_logger().info('Go2 本体里程计与 MID-360S 导航输入已启动，安装外参 ' + str(mount_path))
+            self.get_logger().info('雷达自回波过滤：物理雷达中心 XYZ 各 ±0.30 m；保留前后左右有符号坐标，不产生清障射线。')
+            if archived_driver['state'] == 'not_recorded':
+                self.get_logger().warning('旧地图未记录驱动 extrinsic_parameter；当前驱动已核实为单位变换，历史驱动外参仍需现场核对。')
+
+        def report(self):
+            report = dict(self.diagnostics)
+            stamp = report.get('source_stamp_ns')
+            report['source_age_s'] = None if stamp is None else (self.get_clock().now().nanoseconds-stamp)/1e9
+            self.status.publish(String(data=json.dumps(report, ensure_ascii=False, allow_nan=False)))
 
         def check_publishers(self):
             raw = self.count_publishers(RAW_ODOM)
@@ -191,6 +213,7 @@ def main():
                                               and infos[0].node_namespace == self.get_namespace()
                                               for infos in publishers.values())
             if not self.exclusive:
+                self.diagnostics['state'] = 'waiting_for_unique_sources'
                 self.samples.clear()
                 self.pending = None
                 counts = {topic: len(infos) for topic, infos in publishers.items()}
@@ -264,8 +287,12 @@ def main():
                 self.pending = None
                 self.last_scan_ns = start
                 history = list(self.samples)
+                raw_counts = sector_counts(lidar_xyz(points))
+                retained, self_removed = filter_lidar_self(points)
+                if not len(retained):
+                    raise ValueError('雷达近场自回波过滤后无有效回波')
                 # Time-aligned interpolation and lever arm use the same routines as mapping.
-                world, lidar_pose = place(start, points, history, mount, RANGE_MIN, 40.)
+                world, lidar_pose = place(start, retained, history, mount, RANGE_MIN, 40.)
                 pos, q = interpolate(history, np.array([start], dtype=np.int64))
                 body_pose = np.r_[pos[0], q[0]]
                 if args.go2_cloud:
@@ -275,8 +302,15 @@ def main():
                         world, body_pose, lidar_pose, body_height, band)
                 if not len(cloud):
                     raise ValueError('滤除机身回波后无有效点')
+                body_points = cloud if args.go2_cloud else body_scan(world, body_pose)
+                self.diagnostics.pop('reason', None)
+                self.diagnostics.update(state='publishing_physical_scan', source_stamp_ns=start,
+                    scan_duration_s=(end-start)/1e9, input_points=len(points),
+                    self_removed_points=self_removed, output_points=len(cloud),
+                    raw_lidar_sectors=raw_counts, body_sectors=sector_counts(body_points))
             except (OSError, ValueError, struct.error) as exc:
                 self.pending = None
+                self.diagnostics.update(state='scan_rejected', reason=str(exc))
                 self.get_logger().warning(str(exc), throttle_duration_sec=3.)
                 return
             stamp = Time(sec=start//10**9, nanosec=start%10**9)

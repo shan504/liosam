@@ -7,7 +7,10 @@ from rclpy.time import Time
 from rclpy.qos import QoSProfile,DurabilityPolicy,qos_profile_sensor_data
 from std_msgs.msg import Bool,String
 from nav2_msgs.srv import ManageLifecycleNodes
+from nav2_msgs.msg import CostmapFilterInfo
+from nav_msgs.msg import OccupancyGrid
 from tf2_ros import Buffer,TransformListener,TransformException
+from corridor_boundary import BoundaryGrid,validate_filter_info,MASK_TOPIC,INFO_TOPIC
 
 
 class Nav2Ready(Node):
@@ -17,6 +20,8 @@ class Nav2Ready(Node):
         self.localization_status,self.status_received = None,None
         self.attempted,self.started = False,False
         self.wait_reason,self.wait_reported = None,0.0
+        self.corridor,self.corridor_info = None,False
+        self.corridor_error = 'waiting for corridor mask and keepout filter info'
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer,self)
         self.client = self.create_client(ManageLifecycleNodes,'/lifecycle_manager_navigation/manage_nodes')
@@ -24,6 +29,9 @@ class Nav2Ready(Node):
             QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(Bool,'/localization/valid',self.on_valid,1)
         self.create_subscription(String,'/localization/status',self.on_localization_status,qos_profile_sensor_data)
+        retained = QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(OccupancyGrid,MASK_TOPIC,self.on_corridor,retained)
+        self.create_subscription(CostmapFilterInfo,INFO_TOPIC,self.on_corridor_info,retained)
         self.create_timer(0.1,self.tick)
         self.report('Waiting for accepted GICP and map TF; Nav2 lifecycle startup deferred')
 
@@ -36,6 +44,20 @@ class Nav2Ready(Node):
 
     def on_localization_status(self,msg):
         self.localization_status,self.status_received = msg.data,time.monotonic()
+
+    def on_corridor(self,msg):
+        try:
+            self.corridor = BoundaryGrid.from_message(msg)
+        except (ValueError,TypeError) as error:
+            self.corridor = None
+            self.corridor_error = str(error)
+
+    def on_corridor_info(self,msg):
+        try:
+            self.corridor_info = validate_filter_info(msg)
+        except (ValueError,TypeError) as error:
+            self.corridor_info = False
+            self.corridor_error = str(error)
 
     def localization_wait(self,now):
         if self.received is None:
@@ -64,6 +86,10 @@ class Nav2Ready(Node):
         if self.attempted:
             return
         now = time.monotonic()
+        if self.corridor is None or not self.corridor_info:
+            self.ready_since = None
+            self.waiting('corridor_boundary','Nav2 waiting: '+self.corridor_error)
+            return
         ready = self.valid and self.received is not None and now-self.received<0.5
         reason,text = self.localization_wait(now)
         if ready:

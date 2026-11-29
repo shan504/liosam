@@ -142,7 +142,7 @@ class LargeNavigationGrid(unittest.TestCase):
             source, _, _ = archive(root, 'progress_test', (-2., -3.), (4., 5.), True)
             output, progress = io.StringIO(), io.StringIO()
             with redirect_stdout(output), redirect_stderr(progress):
-                prepared = port.prepare(source, root/'cache')
+                prepared = port.prepare(source, root/'cache', require_corridor=False)
             self.assertTrue((prepared/'nav.pgm').is_file())
             self.assertEqual(output.getvalue(), '')
             for stage in ('原始回波', '扫描帧', '定位体素', '栅格', '去除导航栅格孤立噪点'):
@@ -189,7 +189,7 @@ class LargeNavigationGrid(unittest.TestCase):
                     source, level, body = archive(root, name, lower, extent, aligned)
                     pcd = source / (name + '.pcd')
                     original_hash = hashlib.sha256(pcd.read_bytes()).digest()
-                    result = port.prepare(source, root / 'cache')
+                    result = port.prepare(source, root / 'cache', require_corridor=False)
                     results.append(result)
                     nav, image = read_grid(result)
                     self.assertGreater(image.size, 4_000_000)
@@ -217,7 +217,7 @@ class LargeNavigationGrid(unittest.TestCase):
                         self.assertEqual(int(image[image.shape[0] - 1 - row_from_bottom, col]), 0)
                     before = {p.name: (p.stat().st_size, p.stat().st_mtime_ns)
                               for p in result.iterdir() if p.is_file()}
-                    self.assertEqual(port.prepare(source, root / 'cache'), result)
+                    self.assertEqual(port.prepare(source, root / 'cache', require_corridor=False), result)
                     self.assertEqual(before, {p.name: (p.stat().st_size, p.stat().st_mtime_ns)
                                               for p in result.iterdir() if p.is_file()})
                     self.assertEqual(original_hash, hashlib.sha256(pcd.read_bytes()).digest())
@@ -280,7 +280,7 @@ class LargeNavigationGrid(unittest.TestCase):
                       for p in source.rglob('*') if p.is_file()}
             with mock.patch.object(port, 'clean_directory', side_effect=OSError('simulated full disk')):
                 with self.assertRaisesRegex(OSError, 'simulated full disk'):
-                    port.prepare(source, root / 'cache')
+                    port.prepare(source, root / 'cache', require_corridor=False)
             self.assertEqual(list((root / 'cache').glob('original-go2-*')), [])
             self.assertEqual(list((root / 'cache').glob('.preparing-go2-*')), [])
             self.assertEqual(before, {p.relative_to(source): hashlib.sha256(p.read_bytes()).digest()

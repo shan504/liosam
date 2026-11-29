@@ -74,6 +74,8 @@ class LocalizationDeadline(unittest.TestCase):
         self.align_hook = self.serialize_hook = None
         self.accepted = True
         self.align_calls = []
+        self.solve_source_points = []
+        self.rejection_reason = 'overlap/residual rejected'
         # Asymmetric real coordinates; this harness never substitutes an
         # all-zero scan that could accidentally pass the finite/range filter.
         rng = np.random.default_rng(930)
@@ -95,11 +97,12 @@ class LocalizationDeadline(unittest.TestCase):
 
         def align(source, target, guess, **kwargs):
             self.align_calls.append(kwargs)
+            self.solve_source_points.append(np.asarray(source.points).copy())
             if self.align_hook is not None:
                 self.align_hook()
             return Obj(accepted=self.accepted, transform=self.solution.copy(), fitness=.9,
                        rmse=.03 if self.accepted else 1.,
-                       reason='accepted' if self.accepted else 'overlap/residual rejected')
+                       reason='accepted' if self.accepted else self.rejection_reason)
 
         def serialized(header, points):
             if self.serialize_hook is not None:
@@ -205,8 +208,8 @@ class LocalizationDeadline(unittest.TestCase):
                 n = self.reset()
                 # For old receipt, a newer empty packet keeps callbacks live
                 # but must not make the old contributing geometry fresh.
-                self.set_input(self.ros_ns - (1_200_000_000 if cause == 'stamp' else 200_000_000),
-                               499.8 if cause == 'stamp' else 498.8,
+                self.set_input(self.ros_ns - (2_200_000_000 if cause == 'stamp' else 200_000_000),
+                               499.8 if cause == 'stamp' else 497.8,
                                latest_empty=cause == 'receipt')
                 n.process()
                 self.assert_not_committed()
@@ -217,8 +220,8 @@ class LocalizationDeadline(unittest.TestCase):
             with self.subTest(phase=phase):
                 n = self.reset()
                 def delay():
-                    self.monotonic += 1.1
-                    self.ros_ns += 1_100_000_000
+                    self.monotonic += 2.1
+                    self.ros_ns += 2_100_000_000
                 if phase == 'solver':
                     self.align_hook = delay
                 else:
@@ -226,6 +229,83 @@ class LocalizationDeadline(unittest.TestCase):
                 n.process()
                 self.assert_not_committed()
                 self.assertIn('too old', n.last_failure)
+
+    def test_slow_but_bounded_localization_retains_original_scan_anchor(self):
+        n = self.node
+        n.process()
+        self.monotonic += .2
+        self.ros_ns += 200_000_000
+        self.set_input(self.ros_ns - 100_000_000, 500.1)
+        source_stamp = self.ros_ns - 100_000_000
+        def delay():
+            self.monotonic += 1.2
+            self.ros_ns += 1_200_000_000
+        self.align_hook = delay
+        n.process()
+        self.assertEqual(n.last_failure, '')
+        self.assertAlmostEqual(n.last_accepted, 500.1)
+        self.assertGreater(self.monotonic-n.last_accepted, 1.)
+        self.assertEqual(n.odom_budget.stamp, source_stamp)
+        self.assertEqual(n.normal_recovery_confirmation.call_args.args[3], source_stamp)
+        self.assertEqual(self.align_calls[-1]['max_rmse'], .25)
+        self.assertFalse(n.localization_target.get.call_args.kwargs['need_coarse'])
+
+    def test_delayed_commit_preserves_motion_observed_during_solver(self):
+        n = self.node
+        n.process()
+        self.monotonic += .2
+        self.ros_ns += 200_000_000
+        self.set_input(self.ros_ns-100_000_000, 500.1)
+        source_stamp = self.ros_ns-100_000_000
+        def measured_motion():
+            away = self.odom.copy()
+            away[0, 3] += .9
+            n.odom_budget.observe(away, source_stamp+100_000_000)
+            n.odom_budget.observe(self.odom, source_stamp+200_000_000)
+            self.monotonic += .2
+            self.ros_ns += 200_000_000
+        self.align_hook = measured_motion
+        n.process()
+        self.assertEqual(n.last_failure, '')
+        self.assertEqual(n.last_accepted, 500.1)
+        self.assertAlmostEqual(n.odom_budget.distance, 1.8)
+        self.assertEqual(n.odom_budget.exceeded(1.5, np.deg2rad(120.)), 'odometry_distance_limit')
+        self.assertEqual(n.odom_budget.stamp, source_stamp+200_000_000)
+
+    def test_localization_radius_only_crops_solver_not_map_or_mapping(self):
+        for origin in [(0., 0., 0.), (200., -70., 2.3)]:
+            for mode in ['localization', 'mapping']:
+                with self.subTest(origin=origin, mode=mode):
+                    n = self.reset(origin, mode)
+                    far = self.scan.copy()
+                    far[:, 0] += 14.
+                    self.scan = np.vstack((self.scan, far))
+                    self.set_input(self.ros_ns-200_000_000, 499.8)
+                    before = n.points.copy()
+                    if mode == 'mapping':
+                        n.mapping_store = Obj(nearby=Mock(return_value=self.map_points.copy()),
+                                              prepare=Mock(return_value=object()), commit=Mock())
+                        n.grid = Obj(prepare_observation=Mock(return_value=set()), free=set())
+                    n.process()
+                    self.assertEqual(n.last_failure, '')
+                    self.assertEqual(len(self.solve_source_points[-1]), 240 if mode == 'localization' else 480)
+                    np.testing.assert_array_equal(n.points, before)
+
+    def test_recoverable_failure_holds_but_pose_jump_clears_acceptance(self):
+        for reason, must_keep in [('overlap/residual rejected', True), ('innovation rejected', False)]:
+            with self.subTest(reason=reason):
+                n = self.reset()
+                n.process()
+                accepted_time = n.last_accepted
+                accepted_correction = n.correction.copy()
+                self.monotonic += .2
+                self.ros_ns += 200_000_000
+                self.set_input(self.ros_ns-100_000_000, 500.1)
+                self.accepted, self.rejection_reason = False, reason
+                n.process()
+                self.assertEqual(n.last_accepted, accepted_time if must_keep else None)
+                np.testing.assert_array_equal(n.correction, accepted_correction)
+                self.assertIn(reason, n.last_failure)
 
     def test_manual_initialpose_generation_supersedes_inflight_match(self):
         n = self.node
@@ -267,8 +347,8 @@ class LocalizationDeadline(unittest.TestCase):
         self.set_input(self.ros_ns - 100_000_000, 500.1)
 
         def delay():
-            self.monotonic += 1.1
-            self.ros_ns += 1_100_000_000
+            self.monotonic += 2.1
+            self.ros_ns += 2_100_000_000
 
         self.align_hook = delay
         n.process()

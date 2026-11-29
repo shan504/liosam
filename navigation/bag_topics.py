@@ -5,7 +5,7 @@ RECORD_TOPICS = REPLAY_TOPICS + (
     '/utlidar/robot_odom', '/tf', '/tf_static', '/initialpose', '/goal_pose',
     '/localization/valid', '/localization/status', '/localization/state',
     '/navigation/startup_status', '/navigation/obstacle_cloud',
-    '/navigation/obstacle_status', '/navigation/measured_scan_obstacles', '/rosout',
+    '/navigation/obstacle_status', '/navigation/measured_scan_obstacles', '/navigation/sensor_status', '/rosout',
     '/localization/recovery', '/operator/status', '/control/status',
     '/plan', '/local_plan', '/scan', '/cmd_vel', '/cmd_vel_nav', '/cmd_vel_smoothed')
 
