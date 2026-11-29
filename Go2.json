@@ -190,7 +190,7 @@
           "pointSize": 1.5,
           "colorMode": "flat",
           "flatColor": "#ffb84dcc",
-          "decayTime": 1.0
+          "decayTime": 0
         }
       },
       "layers": {},
@@ -385,7 +385,7 @@
           "pointSize": 1.5,
           "colorMode": "flat",
           "flatColor": "#ffb84dcc",
-          "decayTime": 1.0
+          "decayTime": 0
         }
       },
       "layers": {},

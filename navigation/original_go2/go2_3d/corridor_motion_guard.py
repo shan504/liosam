@@ -6,9 +6,11 @@ It does not create free cells, change a velocity, or grant motion authority.
 import ast
 import math
 from pathlib import Path
+import time
 
 import numpy as np
 import yaml
+from corridor_boundary import polygon_cells
 
 
 def load_footprint(path):
@@ -75,6 +77,61 @@ class MotionCorridorGuard:
         self.grid = None
         self.info_ready = False
         self.reason = 'corridor_waiting_mask'
+        self.rejected_checks = {}
+        self.last_rejection = None
+        self.last_rejection_time = None
+
+    def _reject(self, reason, pose, command, pose_age, *, sample_pose=None,
+                sample_time=None, footprint=None):
+        """Keep one bounded rejection even if the next command is accepted.
+
+        Counters count guard checks (command callbacks AND timer rechecks),
+        not DDS commands. Geometry is collected only after a failed check;
+        it never affects the acceptance decision or expands the allowed road.
+        """
+        self.reason = reason
+        self.rejected_checks[reason] = self.rejected_checks.get(reason, 0) + 1
+        now = time.monotonic()
+        def number(value):
+            return round(float(value), 6) if math.isfinite(value) else None
+        detail = {'reason': reason, 'time_monotonic_s': round(now, 6),
+                  'pose': None if pose is None else [number(v) for v in pose],
+                  'pose_age_s': number(pose_age), 'command': [number(v) for v in command]}
+        if sample_pose is not None:
+            detail.update(sample_time_s=number(sample_time),
+                          sample_pose=[number(v) for v in sample_pose])
+            try:
+                x, y, yaw = sample_pose
+                c, s = math.cos(yaw), math.sin(yaw)
+                polygon = footprint @ np.array([[c, s], [-s, c]]) + [x, y]
+                cells = polygon_cells(polygon, self.grid.resolution, self.grid.origin)
+                inside = ((cells[:, 0] >= 0) & (cells[:, 1] >= 0) &
+                          (cells[:, 0] < self.grid.width) & (cells[:, 1] < self.grid.height))
+                allowed = np.zeros(len(cells), dtype=bool)
+                allowed[inside] = self.grid.allowed[cells[inside, 1], cells[inside, 0]]
+                bad = cells[~allowed]
+                detail.update(overlap_cells=len(cells), outside_cells=len(bad),
+                              outside_map_cells=int(np.count_nonzero(~inside)),
+                              cell_resolution_m=self.grid.resolution,
+                              # Up to four [column,row] indices and their map XY
+                              # centres distinguish edge grazing from a genuinely
+                              # misplaced footprint without growing the log.
+                              outside_cell_examples=bad[:4].tolist(),
+                              outside_xy_examples=np.round(self.grid.origin +
+                                  (bad[:4] + .5)*self.grid.resolution, 6).tolist())
+            except Exception as error:
+                # Evidence collection must never interrupt the already-decided
+                # rejection/StopMove, even for numerically invalid far-away TF.
+                detail['geometry_diagnostic_error'] = type(error).__name__
+        self.last_rejection, self.last_rejection_time = detail, now
+        return False
+
+    def diagnostics(self, now=None):
+        now = time.monotonic() if now is None else now
+        return {'rejected_checks_by_reason': dict(self.rejected_checks),
+                'last_rejection_age_s': (None if self.last_rejection_time is None else
+                                         round(max(0., now-self.last_rejection_time), 3)),
+                'last_rejection': self.last_rejection}
 
     def accept_info(self, message):
         self.info_ready = bool(message.type == 0 and message.base == 0. and
@@ -86,29 +143,24 @@ class MotionCorridorGuard:
     def check(self, pose, command, pose_age):
         """Return False for unobserved/outside cells, stale TF, or any swept overlap."""
         if not all(math.isfinite(v) for v in command):
-            self.reason = 'corridor_nonfinite_command'
-            return False
+            return self._reject('corridor_nonfinite_command', pose, command, pose_age)
         # A stop remains possible before any map or localization is available.
         if not any(abs(v) > 1e-9 for v in command):
             return True
         if self.grid is None:
-            self.reason = 'corridor_waiting_mask'
-            return False
+            return self._reject('corridor_waiting_mask', pose, command, pose_age)
         if not self.info_ready:
-            self.reason = 'corridor_waiting_filter_info'
-            return False
+            return self._reject('corridor_waiting_filter_info', pose, command, pose_age)
         if pose is None or not np.isfinite(pose).all() or len(pose) != 3:
-            self.reason = 'corridor_pose_unavailable'
-            return False
+            return self._reject('corridor_pose_unavailable', pose, command, pose_age)
         # Same bounded source-TF deadline as localization_odom_timeout. This
         # does not renew the pose or bypass the footprint/sweep checks below.
         if not math.isfinite(pose_age) or not -.1 <= pose_age <= .6:
-            self.reason = 'corridor_pose_stale'
-            return False
+            return self._reject('corridor_pose_stale', pose, command, pose_age)
         x, y, yaw = pose
         if not self.grid.footprint_allowed(x, y, yaw, self.footprint):
-            self.reason = 'corridor_current_footprint_outside'
-            return False
+            return self._reject('corridor_current_footprint_outside', pose, command, pose_age,
+                                sample_pose=pose, sample_time=0., footprint=self.footprint)
         vx, vy, wz = command
         # Bound motion of EVERY footprint vertex between samples. Expand each
         # sampled polygon by the maximum half-step vertex travel, covering the
@@ -130,10 +182,9 @@ class MotionCorridorGuard:
             else:
                 dx = (vx * math.sin(angle) + vy * (math.cos(angle) - 1.)) / wz
                 dy = (vx * (1. - math.cos(angle)) + vy * math.sin(angle)) / wz
-            if not self.grid.footprint_allowed(x + cosine * dx - sine * dy,
-                                               y + sine * dx + cosine * dy,
-                                               yaw + angle, swept_footprint):
-                self.reason = 'corridor_predicted_boundary'
-                return False
+            sample = (x + cosine * dx - sine * dy, y + sine * dx + cosine * dy, yaw + angle)
+            if not self.grid.footprint_allowed(*sample, swept_footprint):
+                return self._reject('corridor_predicted_boundary', pose, command, pose_age,
+                                    sample_pose=sample, sample_time=t, footprint=swept_footprint)
         self.reason = 'corridor_command_inside'
         return True

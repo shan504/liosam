@@ -78,7 +78,7 @@ class SharedFoxgloveLayout(unittest.TestCase):
         self.assertNotEqual(topics["/plan"]["gradient"], topics["/local_plan"]["gradient"])
         for topic in ("/navigation/display/global_costmap", "/local_costmap/costmap"):
             self.assertLessEqual(topics[topic]["alpha"], .2)
-        self.assertGreater(topics["/navigation/display/scan_obstacles"]["decayTime"], 0.)
+        self.assertEqual(topics["/navigation/display/scan_obstacles"]["decayTime"], 0.)
         # The original full global grid remains 1Hz for navigation; only the
         # display relay is subscribed in the unified layout over Wi-Fi.
         self.assertFalse(topics.get('/global_costmap/costmap', {}).get('visible', False))
@@ -89,6 +89,16 @@ class SharedFoxgloveLayout(unittest.TestCase):
         self.assertEqual(image["imageMode"].get("rotation", 0), 0)
         topics = {panel["topicPath"] for panel in self.panels["RawMessages"]}
         self.assertTrue({"/localization/valid", "/localization/status", "/operator/status"} <= topics)
+
+    def test_both_views_explicitly_disable_raw_clouds_without_hiding_the_road(self):
+        for view in self.panels['3D']:
+            with self.subTest(panel=view['foxglovePanelTitle']):
+                for topic in ('/map_cloud', '/registered_cloud', '/point_cloud2'):
+                    self.assertIs(view['topics'][topic]['visible'], False)
+                for topic in ('/map', '/navigation/display/map_obstacles', '/navigation/display/scan_obstacles'):
+                    self.assertIs(view['topics'][topic]['visible'], True)
+                self.assertEqual(view['topics']['/navigation/display/scan_obstacles']['decayTime'], 0)
+                self.assertTrue(view['cameraState']['perspective'])
 
     def test_navigation_buttons_still_send_the_expected_commands(self):
         messages = [(button["topicName"], button["datatype"], json.loads(button["value"]))

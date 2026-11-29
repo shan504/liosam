@@ -13,10 +13,14 @@ TRAJECTORY_TIME = 1.20
 # Restore the original shan504/go2 forward policy. The field run with seven
 # samples selected weak forward commands and repeatedly made no progress.
 FORWARD_SAMPLES = 2
-# From rest: -1.2, -0.8, -0.4, 0, 0.4, 0.8, 1.2 rad/s. Merely widening
-# max_vel_theta with 31 samples would still allow ineffective tiny turns.
-# At high measured yaw the iterator still respects acceleration reachability.
-ANGULAR_SAMPLES = 7
+# Keep the strong turn limit, but also sample gentle road curvature. Seven
+# samples offered only straight or >=0.4 rad/s near rest: at 0.30 m/s that
+# jumps from a straight line to a 0.75 m radius. The field log alternated
+# these choices while the body repeatedly reached the corridor boundary.
+# 31 samples add 0.08 rad/s (3.75 m radius) without lowering the 1.20 limit.
+# Reachability and the joint XY/yaw minimum still reject ineffective pure
+# turns; a small yaw while moving forward remains a valid tracking command.
+ANGULAR_SAMPLES = 31
 OSCILLATION_RESET_TIME = 2.0
 ARRIVAL_RADIUS = 0.30
 PATH_HEADING_THRESHOLD = 0.35

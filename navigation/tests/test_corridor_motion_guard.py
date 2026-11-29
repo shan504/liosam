@@ -1,5 +1,6 @@
 """Actual corridor geometry and final DDS stop behavior, without a robot."""
 import ast
+import json
 import math
 from pathlib import Path
 import sys
@@ -7,6 +8,7 @@ import tempfile
 import time
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import yaml
@@ -35,6 +37,67 @@ def guard(grid):
 
 
 class CorridorCommands(unittest.TestCase):
+    def test_rejection_geometry_survives_next_success_on_two_maps(self):
+        for offset in ((0., 0.), (200., -80.)):
+            with self.subTest(origin=offset):
+                tested = guard(road(offset))
+                x, y = np.asarray(offset) + [3., .35]
+                self.assertFalse(tested.check((x, y, 0.), (.3, 0., 0.), .08))
+                detail = tested.diagnostics()['last_rejection']
+                self.assertEqual(detail['reason'], 'corridor_current_footprint_outside')
+                self.assertEqual(detail['pose'], [x, y, 0.])
+                self.assertEqual(detail['command'], [.3, 0., 0.])
+                self.assertEqual(detail['sample_time_s'], 0.)
+                self.assertEqual(detail['pose_age_s'], .08)
+                self.assertGreater(detail['outside_cells'], 4)
+                self.assertEqual(detail['outside_map_cells'], 0)
+                self.assertEqual(len(detail['outside_cell_examples']), 4)
+                for cell, xy in zip(detail['outside_cell_examples'], detail['outside_xy_examples']):
+                    self.assertFalse(tested.grid.allowed[cell[1], cell[0]])
+                    np.testing.assert_allclose(xy, tested.grid.origin+(np.array(cell)+.5)*.05)
+                # A subsequent accepted command changes current status only;
+                # it cannot erase evidence of the just-observed StopMove cause.
+                self.assertTrue(tested.check((x, offset[1], 0.), (.3, 0., 0.), .05))
+                self.assertEqual(tested.reason, 'corridor_command_inside')
+                saved = tested.diagnostics(tested.last_rejection_time+2.)
+                self.assertEqual(saved['last_rejection'], detail)
+                self.assertEqual(saved['last_rejection_age_s'], 2.)
+                self.assertEqual(saved['rejected_checks_by_reason'],
+                                 {'corridor_current_footprint_outside': 1})
+
+    def test_predicted_boundary_and_stale_tf_have_distinct_bounded_evidence(self):
+        tested = guard(road())
+        self.assertFalse(tested.check((9.5, 0., 0.), (.3, 0., 0.), .02))
+        detail = tested.diagnostics()['last_rejection']
+        self.assertEqual(detail['reason'], 'corridor_predicted_boundary')
+        self.assertGreater(detail['sample_time_s'], 0.)
+        self.assertLess(detail['sample_time_s'], tested.horizon)
+        self.assertGreater(detail['sample_pose'][0], detail['pose'][0])
+        self.assertGreater(detail['outside_cells'], 0)
+        # Even continuous rejections retain one small sample, not an expanding
+        # per-command history. Stale TF is never misreported as a geometric hit.
+        for _ in range(100):
+            self.assertFalse(tested.check((3., 0., 0.), (.3, 0., 0.), .7))
+        status = tested.diagnostics()
+        self.assertEqual(status['rejected_checks_by_reason'],
+                         {'corridor_predicted_boundary': 1, 'corridor_pose_stale': 100})
+        self.assertNotIn('outside_cells', status['last_rejection'])
+        self.assertEqual(status['last_rejection']['pose_age_s'], .7)
+        self.assertLess(len(json.dumps(status, allow_nan=False)), 1500)
+        self.assertFalse(tested.check(None, (float('nan'), 0., 0.), float('inf')))
+        detail = tested.diagnostics()['last_rejection']
+        self.assertEqual(detail['command'], [None, 0., 0.])
+        self.assertIsNone(detail['pose_age_s'])
+        json.dumps(tested.diagnostics(), allow_nan=False)
+
+    def test_failed_diagnostic_never_prevents_motion_rejection(self):
+        tested = guard(road())
+        with patch('corridor_motion_guard.polygon_cells', side_effect=ValueError('bad geometry')):
+            self.assertFalse(tested.check((30., 0., 0.), (.3, 0., 0.), .02))
+        detail = tested.diagnostics()['last_rejection']
+        self.assertEqual(detail['reason'], 'corridor_current_footprint_outside')
+        self.assertEqual(detail['geometry_diagnostic_error'], 'ValueError')
+
     def test_two_maps_forward_and_turn_leave_boundary(self):
         for name, offset in [('yard', (0., 0.)), ('orchard', (200., -80.))]:
             with self.subTest(map=name):
@@ -109,7 +172,8 @@ class DDSBoundaryGate(unittest.TestCase):
                 action, _ = self.gate.poll(time.monotonic(), True)
                 if action == 'stop':
                     self.send_stop()
-        namespace = {'Go2EduBridge': Base, 'time': time, 'math': math}
+        namespace = {'Go2EduBridge': Base, 'time': time, 'math': math,
+                     'json': json, 'String': NS}
         exec(compile(ast.Module(body=[cls], type_ignores=[]), 'control_bridge.py', 'exec'), namespace)
         obj = namespace['LocalizedBridge'].__new__(namespace['LocalizedBridge'])
         obj.gate = CommandGate(max_linear=.3, max_yaw=1.2)
@@ -139,6 +203,27 @@ class DDSBoundaryGate(unittest.TestCase):
         self.assertIsNone(node.gate.command)
         node.control_tick()
         self.assertEqual(node.stops, ['stop'])
+
+    def test_status_contains_persistent_rejection_before_verbose_sensor_details(self):
+        node = self.node()
+        node.corridor = guard(road())
+        self.assertFalse(node.corridor.check((3., .35, 0.), (.3, 0., 0.), .08))
+        self.assertTrue(node.corridor.check((3., 0., 0.), (.3, 0., 0.), .05))
+        node.localization_state_received = time.monotonic()
+        node.localization_state = 'tracking valid=True'
+        node.move_requests = node.nonzero_move_requests = node.stop_requests = 0
+        node.last_raw_cmd = node.last_move = node.last_response = None
+        node.clock_map = NS(status=lambda: {})
+        node.sensor_timing = {}
+        samples = []
+        node.motion_status = NS(publish=lambda msg: samples.append(msg.data))
+        node.publish_motion_status()
+        text = samples[0]
+        self.assertIn('corridor=corridor_command_inside', text)
+        self.assertLess(text.index('corridor_diagnostics='), text.index('sensor_clock='))
+        detail, _ = json.JSONDecoder().raw_decode(text.split('corridor_diagnostics=', 1)[1])
+        self.assertEqual(detail['last_rejection']['reason'], 'corridor_current_footprint_outside')
+        self.assertGreater(detail['last_rejection']['outside_cells'], 0)
 
 
 if __name__ == '__main__':

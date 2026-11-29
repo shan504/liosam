@@ -111,7 +111,13 @@ class OriginalNavigationIntegration(unittest.TestCase):
             # From rest the simulation window must reach the 0.30 candidate;
             # a one-tick dynamic window would silently restore weak commands.
             self.assertGreaterEqual(follow['acc_lim_x'] * follow['sim_time'], .30)
-            self.assertEqual(follow['vtheta_samples'], 7)
+            self.assertEqual(follow['vtheta_samples'], 31)
+            # Gentle field-road bends must have forward tracking candidates,
+            # not only straight or a 0.75 m turn radius. Preserve the large
+            # endpoint turn rate at the same time.
+            yaw_step = 2 * follow['max_vel_theta'] / (follow['vtheta_samples'] - 1)
+            self.assertLessEqual(yaw_step, .08 + 1e-9)
+            self.assertGreaterEqual(follow['max_vel_x'] / yaw_step, 3.75 - 1e-9)
             self.assertEqual(follow['max_vel_x'], .30)
             self.assertEqual(follow['max_vel_theta'], 1.20)
             self.assertEqual(follow['rotate_to_heading_angular_vel'], 1.20)
@@ -149,7 +155,7 @@ class OriginalNavigationIntegration(unittest.TestCase):
         gate.max_linear, gate.max_yaw = motion.LINEAR_SPEED, motion.YAW_SPEED
         gate.set_enabled(True)
         for x in (0., motion.LINEAR_SPEED):
-            for yaw in [-1.2, -.8, -.4, -.173684, 0., .173684, .4, .8, 1.2]:
+            for yaw in [-1.2, -.8, -.4, -.173684, -.08, 0., .08, .173684, .4, .8, 1.2]:
                 with self.subTest(x=x, yaw=yaw):
                     gate.receive(x, 0., yaw, 10.)
                     action, command = gate.poll(10.01, True)

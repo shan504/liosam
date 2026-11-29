@@ -37,13 +37,13 @@ def grid_message(allowed, resolution=.05, origin=(-1.,-1.)):
                                 orientation=NS(x=0.,y=0.,z=0.,w=1.))))
 
 
-def boundary_from_bundle(bundle):
+def boundary_from_bundle(bundle,mask_name='corridor_keepout.pgm'):
     meta = yaml.safe_load((bundle/'metadata.yaml').read_text())
     validate_boundary(bundle,meta)
     config,pixels = read_grid(bundle)
     # Read the ordinary map helper with the mask image, preserving lower-left orientation.
     from grid_io import read_pgm
-    mask = read_pgm(bundle/'corridor_keepout.pgm')
+    mask = read_pgm(bundle/mask_name)
     try:
         return BoundaryGrid(np.array(mask[::-1] < 100),config['resolution'],config['origin'][:2]), pixels,meta
     finally:
@@ -122,28 +122,36 @@ class StrictMapBoundary(unittest.TestCase):
                     validate_boundary(directory,{'corridor_boundary':descriptor})
                     mask=read_pgm(directory/'corridor_keepout.pgm')
                     static=read_pgm(directory/'nav.pgm')
+                    core=read_pgm(directory/'corridor_core.pgm')
                     try:
-                        np.testing.assert_array_equal(mask[::-1],np.where(allowed,0,100))
-                        np.testing.assert_array_equal(static[::-1],np.where(allowed,254,0))
+                        updated=yaml.safe_load((directory/'nav.yaml').read_text())
+                        lower=np.rint(np.asarray(updated['origin'][:2])/.05).astype(int)
+                        cy,cx=np.nonzero(core[::-1]==0)
+                        self.assertEqual(set(zip(cx+lower[0],cy+lower[1])),cells)
+                        expanded=mask[::-1]==0
+                        np.testing.assert_array_equal(static[::-1],np.where(expanded,254,0))
+                        self.assertTrue(np.all(expanded[core[::-1]==0]))
                         self.assertEqual(descriptor['interior_policy'],'all_confirmed_cells_free')
                         # Keepout is a max merge; static permission never
                         # clears a fresh live obstacle inside the same road.
-                        live=np.zeros(allowed.shape,dtype='u1');live[30,40]=254
-                        merged=np.maximum(live,np.where(allowed,0,254))
-                        self.assertEqual(merged[30,40],254)
-                        self.assertTrue((merged[~allowed]==254).all())
+                        column,row=-lower
+                        live=np.zeros(expanded.shape,dtype='u1');live[row,column]=254
+                        merged=np.maximum(live,np.where(expanded,0,254))
+                        self.assertEqual(merged[row,column],254)
+                        self.assertTrue((merged[~expanded]==254).all())
+                        pixel_row=expanded.shape[0]-1-row
                     finally:
-                        mask._mmap.close();static._mmap.close()
+                        mask._mmap.close();static._mmap.close();core._mmap.close()
                     static=read_pgm(directory/'nav.pgm',mode='r+')
-                    static[70-1-30,40]=0
+                    static[pixel_row,column]=0
                     static.flush();static._mmap.close()
                     with self.assertRaisesRegex(ValueError,'未全部设为可通行'):
                         validate_boundary(directory,{'corridor_boundary':descriptor})
                     static=read_pgm(directory/'nav.pgm',mode='r+')
-                    static[70-1-30,40]=254
+                    static[pixel_row,column]=254
                     static.flush();static._mmap.close()
                     mask=read_pgm(directory/'corridor_keepout.pgm',mode='r+')
-                    mask[70-1-30,40]=99
+                    mask[pixel_row,column]=99
                     mask.flush();mask._mmap.close()
                     descriptor['mask_sha256']=hashlib.sha256((directory/'corridor_keepout.pgm').read_bytes()).hexdigest()
                     with self.assertRaisesRegex(ValueError,'0/100 二值'):
@@ -167,7 +175,9 @@ class StrictMapBoundary(unittest.TestCase):
                     np.testing.assert_array_equal(pixels[grid.allowed],254)
                     probes=apply(np.array([[.1,0.,0.],[2.,0.,0.],[3.5,0.,0.],
                                            [2.,.85,0.],[-1.,0.,0.]]),record['lane'])[:,:2]
-                    np.testing.assert_array_equal(grid.contains(probes),[True,True,True,False,False])
+                    core,_,_=boundary_from_bundle(bundle,'corridor_core.pgm')
+                    np.testing.assert_array_equal(core.contains(probes),[True,True,True,False,False])
+                    np.testing.assert_array_equal(grid.contains(probes),[True,True,True,True,True])
                     start=np.asarray(meta['map_start_pose'])
                     yaw=math.atan2(start[1,0],start[0,0])
                     self.assertTrue(grid.footprint_allowed(start[0,3],start[1,3],yaw))
@@ -176,7 +186,7 @@ class StrictMapBoundary(unittest.TestCase):
                     localized=apply(point_array(bundle/'map.pcd'),np.linalg.inv(record['lane']))
                     self.assertTrue(np.any((localized[:,2]>14.) & (abs(localized[:,1])<.5)))
 
-    def test_hairpin_keeps_unsurveyed_middle_blocked_and_dynamic_marking_can_still_block(self):
+    def test_hairpin_core_preserves_unsurveyed_middle_and_dynamic_marking_can_still_block(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             record=make_recording(root,'boundary_hairpin',tilted=True)
@@ -204,7 +214,11 @@ class StrictMapBoundary(unittest.TestCase):
             grid,pixels,_=boundary_from_bundle(bundle)
             probes=apply(np.array([[0.,0.,0.],[1.6,.8,0.],[0.,1.6,0.],[0.,.8,0.]]),
                          record['lane'])[:,:2]
-            np.testing.assert_array_equal(grid.contains(probes),[True,True,True,False])
+            core,_,_=boundary_from_bundle(bundle,'corridor_core.pgm')
+            np.testing.assert_array_equal(core.contains(probes),[True,True,True,False])
+            # This narrow gap is within the user's newly authorized 1m
+            # shoulder. Core provenance is unchanged; permission expands.
+            np.testing.assert_array_equal(grid.contains(probes),[True,True,True,True])
             # Actual Humble filter is max-merged after ALL plugins. These exact
             # binary input costs assert intended contract; config test below
             # ensures that contract is wired as a filter, never as an early plugin.
@@ -219,7 +233,7 @@ class StrictMapBoundary(unittest.TestCase):
             live[:]=0
             np.testing.assert_array_equal(np.maximum(live,keepout)[~grid.allowed],254)
 
-    def test_scan_outage_never_connects_unconfirmed_gap(self):
+    def test_scan_outage_never_connects_core_across_unconfirmed_gap(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             record=make_recording(root,'boundary_outage')
@@ -229,8 +243,10 @@ class StrictMapBoundary(unittest.TestCase):
             save_recording(record)
             bundle=prepare(record['version'],root/'cache')
             grid,_,_=boundary_from_bundle(bundle)
+            core,_,_=boundary_from_bundle(bundle,'corridor_core.pgm')
             probes=apply(np.array([[.4,0.,0.],[2.,0.,0.],[3.5,0.,0.]]),record['lane'])[:,:2]
-            np.testing.assert_array_equal(grid.contains(probes),[True,False,True])
+            np.testing.assert_array_equal(core.contains(probes),[True,False,True])
+            np.testing.assert_array_equal(grid.contains(probes),[True,True,True])
 
     def test_missing_corridor_fails_default_and_old_geometry_mode_cannot_supply_nav_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -252,7 +268,8 @@ class KeepoutConfiguration(unittest.TestCase):
             config,_=generated_config(Path(tmp)/'config')
             for name in ('local_costmap','global_costmap'):
                 params=config[name][name]['ros__parameters']
-                self.assertEqual(params['filters'],['corridor_keepout'])
+                self.assertEqual(params['filters'],['corridor_keepout'] +
+                                 (['corridor_preference'] if name == 'global_costmap' else []))
                 from corridor_boundary import PADDED_FOOTPRINT
                 footprint=np.asarray(json.loads(params['footprint']))
                 padded=footprint+np.sign(footprint)*params['footprint_padding']
@@ -263,7 +280,7 @@ class KeepoutConfiguration(unittest.TestCase):
                 self.assertTrue(params['obstacle_layer']['scan']['clearing'])
                 self.assertTrue(params['obstacle_layer']['scan']['marking'])
             source=(GO2/'stack.launch.py').read_text()
-            self.assertIn("'node_names':['map_server','corridor_mask_server','corridor_filter_info_server']",source)
+            self.assertIn("'node_names':['map_server','corridor_mask_server','corridor_filter_info_server',",source)
             self.assertIn("'mask_topic':'/navigation/corridor_mask'",source)
             self.assertIn('nav2_costmap_2d::KeepoutFilter',(GO2/'check_nav2_plugins.py').read_text())
 

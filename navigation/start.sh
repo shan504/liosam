@@ -58,7 +58,7 @@ prepared=$("${docker_cmd[@]}" run --rm --init --network none --user "$(id -u):$(
         printf "%s\n" "$prepared_map"')
 [[ $prepared =~ ^/cache/(original-go2-[a-f0-9]{24})$ ]] || { echo "导航地图准备失败: $prepared" >&2; exit 1; }
 map_cache="$cache/${BASH_REMATCH[1]}"
-for file in map.pcd metadata.yaml nav.yaml nav.pgm corridor_keepout.yaml corridor_keepout.pgm; do
+for file in map.pcd metadata.yaml nav.yaml nav.pgm corridor_keepout.yaml corridor_keepout.pgm corridor_core.yaml corridor_core.pgm corridor_preference.yaml corridor_preference.pgm; do
     [[ -s "$map_cache/$file" ]] || { echo "缺少导航地图文件: $map_cache/$file" >&2; exit 1; }
 done
 /usr/bin/python3 - <<'PY_PORT'

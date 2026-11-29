@@ -23,7 +23,7 @@ MAX_EVENT_SIZE = 4096
 MAX_TRIGGERS = 64
 EXPECTED_SOURCES = ('cmd_vel_nav', 'cmd_vel', 'odom', 'plan', 'local_costmap',
     'localization_valid', 'localization_state', 'control', 'operator', 'startup',
-    'rosout', 'action_status', 'tf', 'waypoints')
+    'rosout', 'action_status', 'tf', 'waypoints', 'obstacle_status')
 
 
 def utc_text(wall_time=None):

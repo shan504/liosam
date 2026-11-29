@@ -35,7 +35,8 @@ class CostmapPlane(unittest.TestCase):
             self.assertEqual(params['robot_base_frame'], 'base_footprint')
             self.assertEqual(params['footprint_padding'], .01)
             self.assertIn('obstacle_layer', params['plugins'])
-            self.assertEqual(params['filters'], ['corridor_keepout'])
+            self.assertEqual(params['filters'], ['corridor_keepout'] +
+                             (['corridor_preference'] if key == 'global_costmap' else []))
         local = config['local_costmap']['local_costmap']['ros__parameters']
         self.assertTrue(local['rolling_window'])
         self.assertEqual((local['width'], local['height']), (4, 4))

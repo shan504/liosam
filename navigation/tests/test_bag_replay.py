@@ -76,7 +76,8 @@ class ReplayContractTests(unittest.TestCase):
                          '/navigation/corridor_mask','/navigation/corridor_filter_info',
                          '/runtime/navigation_map/corridor_keepout.yaml'):
             self.assertIn(required,launch)
-        self.assertIn("'node_names':['map_server','corridor_mask_server','corridor_filter_info_server']",launch)
+        self.assertIn("'node_names':['map_server','corridor_mask_server','corridor_filter_info_server',",launch)
+        self.assertIn("'corridor_preference_server','corridor_preference_info_server'",launch)
 
 
 if __name__=='__main__':unittest.main()

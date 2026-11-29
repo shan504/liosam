@@ -28,6 +28,92 @@ def message(points, *, frame='map', stamp=(5, 7)):
 
 
 class DisplayCloudGeometry(unittest.TestCase):
+    def test_buffer_permission_preserves_nearby_trees_and_clears_only_original_core(self):
+        import yaml
+        import display_cache
+        with tempfile.TemporaryDirectory() as temp:
+            for name, origin, floor in [('yard_shoulders', [12.,-4.], -.327),
+                                        ('farm_shoulders', [-8.,6.], .6)]:
+                with self.subTest(map=name):
+                    directory = Path(temp)/name
+                    directory.mkdir()
+                    # A .5m confirmed center row, with 1m shoulders each side.
+                    core = np.full((5,5),100,dtype=np.uint8)
+                    core[2,:] = 0
+                    outer = np.zeros_like(core)
+                    boundary = dict(frame_id='map',mode='surveyed_corridor_only')
+                    for prefix,stem,pixels in [('mask_','corridor_keepout',outer),
+                                               ('core_mask_','corridor_core',core)]:
+                        payload = b'P5\n5 5\n255\n'+pixels.tobytes()
+                        (directory/(stem+'.pgm')).write_bytes(payload)
+                        (directory/(stem+'.yaml')).write_text(yaml.safe_dump(dict(
+                            image=stem+'.pgm', mode='raw', negate=0,
+                            resolution=.5, origin=[*origin,0.])))
+                        boundary.update({prefix+'yaml':stem+'.yaml', prefix+'image':stem+'.pgm',
+                                         prefix+'sha256':hashlib.sha256(payload).hexdigest()})
+                    metadata = dict(frame_id='map',ground_model=dict(plane=[0,0,1,-floor]),
+                                    corridor_boundary=boundary)
+                    points = np.array([[1.25,1.25,floor+.3],  # Historical return in original road.
+                                       [1.25,1.75,floor+2.], # Tree in newly permitted shoulder.
+                                       [1.25,3.25,floor+5.]], dtype='<f4')
+                    points[:,:2] += origin
+                    (directory/'metadata.yaml').write_text(yaml.safe_dump(metadata))
+                    (directory/'map.pcd').write_bytes(points.tobytes())
+                    report = display_cache.prepare_display_assets(points,directory)
+                    self.assertFalse(report['cached'])
+                    preview = display_cache.load_display_assets(directory)
+                    np.testing.assert_array_equal(preview,points[[1,2]])
+                    # Visual clearing does not remove a new live person in
+                    # either the original road or the new shoulder.
+                    np.testing.assert_allclose(display_cloud.live_display_points(
+                        message(points,frame='base_link'),np.eye(4)),points)
+                    preview._mmap.close()
+                    # Both final navigation geometry and the distinct display
+                    # core participate in cache identity; no stale core reuse.
+                    for stem in ('corridor_core','corridor_keepout'):
+                        path = directory/(stem+'.pgm')
+                        path.write_bytes(path.read_bytes())
+                        self.assertIsNone(display_cache.load_display_assets(directory))
+                        display_cache.prepare_display_assets(points,directory)
+                    incomplete = copy.deepcopy(metadata)
+                    del incomplete['corridor_boundary']['core_mask_sha256']
+                    with self.assertRaisesRegex(ValueError,'core descriptor is incomplete'):
+                        display_cloud.load_display_corridor(directory,incomplete)
+
+    def test_static_display_uses_final_free_mask_including_body_caps_in_two_map_frames(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as temp:
+            for name, origin, floor in [('yard_cap', [10.,-3.], -.327), ('farm_turn', [-4.,8.], .6)]:
+                with self.subTest(map=name):
+                    directory = Path(temp)/name
+                    directory.mkdir()
+                    # Top-down PGM rows differ from ROS's bottom-up grid rows.
+                    payload = b'P5\n3 2\n255\n'+bytes([100,0,100,0,100,100])
+                    (directory/'corridor_keepout.pgm').write_bytes(payload)
+                    (directory/'corridor_keepout.yaml').write_text(yaml.safe_dump(dict(
+                        image='corridor_keepout.pgm', mode='raw', negate=0,
+                        resolution=.1, origin=[*origin,0.])))
+                    metadata = dict(corridor_boundary=dict(frame_id='map', mode='surveyed_corridor_only',
+                        mask_yaml='corridor_keepout.yaml', mask_image='corridor_keepout.pgm',
+                        mask_sha256=hashlib.sha256(payload).hexdigest()))
+                    corridor = display_cloud.load_display_corridor(directory,metadata)
+                    points = np.array([[.05,.05,floor+.2], [.15,.15,floor+4.],
+                                       [.15,.05,floor+.3], [.25,.15,floor+3.]], dtype=float)
+                    points[:,:2] += origin
+                    cloud = message(points)
+                    model = dict(plane=[0.,0.,1.,-floor])
+                    # Static map cells declared clear in the FINAL mask are
+                    # clear in the displayed map too, including body caps.
+                    np.testing.assert_allclose(display_cloud.display_points(cloud,model,corridor=corridor),
+                                               points[[2,3]], atol=1e-6)
+                    # A newly observed person in the road remains visible.
+                    live = message(points,frame='base_link')
+                    np.testing.assert_allclose(display_cloud.live_display_points(live,np.eye(4)),points,atol=1e-6)
+                    corridor.pixels._mmap.close()
+                    metadata['corridor_boundary']['mask_sha256'] = 'bad'
+                    with self.assertRaisesRegex(ValueError, 'does not match'):
+                        display_cloud.load_display_corridor(directory,metadata)
+
     def test_live_display_uses_classified_obstacles_without_plane_or_road_refilter(self):
         from geometry import pose_matrix
         transform = pose_matrix([10., 4., 3.], [0., 0., np.sin(np.pi/4), np.cos(np.pi/4)])

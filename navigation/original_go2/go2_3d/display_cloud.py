@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Ground-free display clouds; never used as GICP or collision inputs."""
 import copy
+import hashlib
 from pathlib import Path
 import sys
 import time
@@ -23,6 +24,7 @@ NOETIC = NAVIGATION.parent / 'noetic'
 sys.path.insert(0, str(NOETIC))
 from surveyed_corridor import index_from_document, read_document, rigid_matrix
 from costmap_preview import SnapshotRelay, GLOBAL_TOPIC, SOURCE_TOPIC
+from grid_io import read_pgm
 
 MAP_TOPIC = '/navigation/display/map_obstacles'
 SCAN_TOPIC = '/navigation/display/scan_obstacles'
@@ -36,8 +38,77 @@ def scan_is_current(stamp_ns, now_ns, valid, valid_received, monotonic_now):
             stamp_ns > 0 and -.1e9 <= now_ns - stamp_ns <= 1.e9)
 
 
+def local_bundle_path(directory, name):
+    directory = Path(directory).resolve()
+    if (not isinstance(name, str) or not name or Path(name).name != name or
+            name in ('.', '..')):
+        raise ValueError('Display source must be local to the selected map bundle')
+    path = (directory/name).resolve(strict=True)
+    if path.parent != directory:
+        raise ValueError('Display source must be local to the selected map bundle')
+    return path
+
+
+class DisplayBoundary:
+    """Query confirmed road core, including turns/body caps but not shoulders."""
+    def __init__(self, pixels, resolution, origin):
+        self.pixels = pixels
+        self.resolution = resolution
+        self.origin = np.asarray(origin, dtype=float)
+        self.height, self.width = pixels.shape
+
+    def contains(self, points):
+        points = np.asarray(points)
+        if points.ndim != 2 or points.shape[1] < 3:
+            raise ValueError('Display corridor queries require Nx3 points')
+        local = (points[:, :2]-self.origin)/self.resolution
+        inside = (np.isfinite(points[:,:3]).all(axis=1) & (local[:,0]>=0) & (local[:,1]>=0) &
+                  (local[:,0]<self.width) & (local[:,1]<self.height))
+        result = np.zeros(len(points), dtype=bool)
+        cells = np.floor(local[inside]).astype(np.int64)
+        # PGM rows are top-to-bottom; ROS occupancy rows start at the origin.
+        result[inside] = self.pixels[self.height-1-cells[:,1], cells[:,0]] == 0
+        return result
+
+
 def load_display_corridor(directory, metadata):
-    """Static road presentation uses the same selected-map geometry as its grid."""
+    """Clear only confirmed road core; a navigable shoulder is still visible.
+
+    Older bundles without a separate shoulder use their original permission
+    mask, or their surveyed union if no raster mask was recorded.
+    """
+    boundary = metadata.get('corridor_boundary')
+    if boundary is not None:
+        if (boundary.get('frame_id') != 'map' or
+                boundary.get('mode') != 'surveyed_corridor_only'):
+            raise ValueError('Display corridor mask must describe map-frame surveyed permission')
+        core_keys = ('core_mask_yaml', 'core_mask_image', 'core_mask_sha256')
+        use_core = any(key in boundary for key in core_keys)
+        if use_core and not all(key in boundary for key in core_keys):
+            raise ValueError('Display road core descriptor is incomplete')
+        prefix = 'core_mask_' if use_core else 'mask_'
+        config_path = local_bundle_path(directory, boundary.get(prefix+'yaml'))
+        image_path = local_bundle_path(directory, boundary.get(prefix+'image'))
+        config = yaml.safe_load(config_path.read_text())
+        resolution = config.get('resolution')
+        origin = np.asarray(config.get('origin'), dtype=float)
+        if (config.get('image') != image_path.name or config.get('mode') != 'raw' or
+                config.get('negate') != 0 or origin.shape != (3,) or
+                not np.isfinite(origin).all() or origin[2] != 0 or
+                not isinstance(resolution, (int,float)) or
+                not np.isfinite(resolution) or resolution <= 0):
+            raise ValueError('Display corridor mask has invalid grid geometry')
+        digest = hashlib.sha256()
+        with image_path.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1024*1024), b''):
+                digest.update(chunk)
+        if digest.hexdigest() != boundary.get(prefix+'sha256'):
+            raise ValueError('Display corridor mask does not match selected map metadata')
+        pixels = read_pgm(image_path)
+        if not np.isin(pixels, [0,100]).all():
+            pixels._mmap.close()
+            raise ValueError('Display corridor mask must contain raw 0/100 cells')
+        return DisplayBoundary(pixels, float(resolution), origin[:2])
     descriptor = metadata.get('surveyed_corridor')
     if descriptor is None:
         return None
@@ -45,10 +116,7 @@ def load_display_corridor(directory, metadata):
     if (not isinstance(name, str) or not name or Path(name).name != name or
             name in ('.', '..')):
         raise ValueError('Display corridor must be local to the selected map bundle')
-    directory = Path(directory).resolve()
-    path = (directory / name).resolve()
-    if path.parent != directory:
-        raise ValueError('Display corridor must be local to the selected map bundle')
+    path = local_bundle_path(directory, name)
     document = read_document(path, expected_frame=metadata['source_frame'])
     return index_from_document(document, metadata['map_from_source_map'])
 
@@ -172,11 +240,15 @@ def main():
             # Prepared directly from the selected PCD, without transferring a
             # hundred-megabyte /map_cloud through DDS and filtering it twice
             # inside this single-threaded live-scan callback executor.
+            cache_error = '显示缓存缺失或已过期'
             try:
                 self.preview = load_display_assets(directory)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 self.preview = None
-                self.get_logger().warning(f'导航显示缓存不可用，使用旧版完整地图输入：{error}')
+                cache_error = str(error)
+            if self.preview is None:
+                self.get_logger().warning(f'导航显示缓存不可用：{cache_error}；兼容模式将接收完整 /map_cloud，'
+                                          '准备较慢。请用 navigation/start.sh 重新启动以生成显示缓存。')
             self.terrain = load_terrain(directory, metadata) if self.preview is None else None
             self.corridor = load_display_corridor(directory, metadata) if self.preview is None else None
             retained = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -203,6 +275,8 @@ def main():
             if self.preview is None and self.terrain is None:
                 self.get_logger().warning('旧地图缓存没有局部地形模型，显示仍使用保存的地面平面；请重新准备导航地图以支持起伏路面。')
             self.get_logger().info('导航显示：静态地图按保存的地形和通行区显示；实时扫描使用 Nav2 同源地面分类的全高度显示点云，按源时间戳变换。')
+            self.get_logger().info('Foxglove 已导入的旧布局不会随代码自动更新：请在两个三维面板关闭 /map_cloud，'
+                                   '启用 /navigation/display/map_obstacles；保留 /map 和当前扫描。')
 
         def receive_map(self, message):
             if not self.map_published:

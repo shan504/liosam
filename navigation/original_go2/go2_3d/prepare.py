@@ -11,7 +11,7 @@ from motion_profile import (configure_navigation, LINEAR_SPEED, TRACKING_YAW_SPE
                             PATH_TURN_SPEED, YAW_ACCELERATION, ANGULAR_SAMPLES,
                             OSCILLATION_RESET_TIME)
 from navigation_grid import current_settings, prepare as prepare_navigation_grid
-from corridor_boundary import INFO_TOPIC, validate_boundary
+from corridor_boundary import INFO_TOPIC, PREFERENCE_INFO_TOPIC, validate_boundary
 sys.path.insert(0, '/opt/go2_project/patches/dds')
 from prepare import prepare as legacy_prepare
 
@@ -64,6 +64,16 @@ def main(mode='mapping'):
         params['filters'] = ['corridor_keepout']
         params['corridor_keepout'] = {'plugin':'nav2_costmap_2d::KeepoutFilter',
                                       'enabled':True,'filter_info_topic':INFO_TOPIC}
+        if key == 'global_costmap':
+            # NavFn plans an XY point. Nonlethal road-edge costs make its
+            # curve prefer the road center before the full body is checked by
+            # DWB and the independent final motion guard. This is deliberately
+            # separate from static permission and the local obstacle costmap.
+            params['filters'].append('corridor_preference')
+            params['corridor_preference'] = {'plugin':'nav2_costmap_2d::KeepoutFilter',
+                'enabled':True,'filter_info_topic':PREFERENCE_INFO_TOPIC}
+        else:
+            params.pop('corridor_preference',None)
         params['denoise_layer'] = {'plugin':'nav2_costmap_2d::DenoiseLayer',
                                   'enabled':True, **settings()}
         params['static_layer'] = {'plugin':'nav2_costmap_2d::StaticLayer', 'map_subscribe_transient_local':True}

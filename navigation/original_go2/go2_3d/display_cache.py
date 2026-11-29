@@ -39,12 +39,29 @@ def _identity(directory):
         if path.parent != directory.resolve():
             raise ValueError('Display source escapes selected map bundle')
         sources[filename] = map_signature(path)
+    boundary = metadata.get('corridor_boundary')
+    if boundary is not None:
+        keys = ['mask_yaml', 'mask_image']
+        core_keys = ('core_mask_yaml', 'core_mask_image', 'core_mask_sha256')
+        if any(key in boundary for key in core_keys):
+            if not all(key in boundary for key in core_keys):
+                raise ValueError('Display road core descriptor is incomplete')
+            keys += ['core_mask_yaml', 'core_mask_image']
+        for key in keys:
+            filename = boundary.get(key)
+            if (not isinstance(filename, str) or not filename or Path(filename).name != filename or
+                    filename in ('.', '..')):
+                raise ValueError('Display mask source must be a local map bundle filename')
+            path = (directory/filename).resolve(strict=True)
+            if path.parent != directory.resolve():
+                raise ValueError('Display mask source escapes selected map bundle')
+            sources[filename] = map_signature(path)
     here = Path(__file__).resolve().parent
     navigation = here.parents[1]
     if not (navigation/'obstacle_view.py').is_file():
         navigation = Path('/repo/navigation')
     implementation = hashlib.sha256()
-    for path in (Path(__file__), here/'display_cloud.py', here/'ground.py', here/'terrain.py',
+    for path in (Path(__file__), here/'display_cloud.py', here/'ground.py', here/'terrain.py', here/'grid_io.py',
                  navigation/'obstacle_view.py', navigation.parent/'noetic/surveyed_corridor.py'):
         implementation.update(path.read_bytes())
     return dict(schema=SCHEMA, voxel=DISPLAY_VOXEL, frame='map', sources=sources,

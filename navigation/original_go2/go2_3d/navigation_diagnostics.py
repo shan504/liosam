@@ -17,6 +17,56 @@ REPORT_SECONDS = 4.0
 MAX_SAMPLES = 2048
 MAX_GRID_CELLS = 65536
 MAX_STATUS_CHARS = 2048
+GUARD_STATUS_MARKER = '; corridor_diagnostics='
+
+
+def structured_status(value, marker=None):
+    """Read bounded evidence JSON; a parse failure never invents clear ground."""
+    source = str(value)[:8192]
+    if marker is not None:
+        position = source.find(marker)
+        if position < 0:
+            return None
+        source = source[position+len(marker):]
+    source = source.encode('utf-8')[:2048].decode('utf-8', errors='ignore')
+    def reject_constant(value):
+        raise ValueError('nonfinite number')
+    try:
+        result, end = json.JSONDecoder(parse_constant=reject_constant).raw_decode(source.lstrip())
+        if not isinstance(result, dict) or (marker is None and source.lstrip()[end:].strip()):
+            raise ValueError('expected JSON object')
+        # Inputs are small JSON objects from diagnostic publishers. Bound even
+        # malformed nested structures before persisting/re-emitting evidence.
+        def bounded(value, depth=0):
+            if depth > 6:
+                return '<depth limit>'
+            if isinstance(value, dict):
+                return {str(k)[:64]: bounded(v,depth+1) for k,v in list(value.items())[:24]}
+            if isinstance(value, list):
+                return [bounded(v,depth+1) for v in value[:8]]
+            if isinstance(value, str):
+                return value[:128]
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError('nonfinite number')
+            return value
+        return dict(parsed=True, details=bounded(result))
+    except (ValueError, TypeError, RecursionError):
+        return dict(parsed=False, reason='missing, malformed or oversized diagnostic JSON')
+
+
+def status_event(name, value):
+    """Preserve structured guard details even when the long status text clips."""
+    result = dict(text=str(value)[:MAX_STATUS_CHARS])
+    details = (structured_status(value, GUARD_STATUS_MARKER) if name == 'control' else
+               structured_status(value) if name == 'obstacle_status' else None)
+    if details is not None:
+        result['corridor_guard' if name == 'control' else 'ground_obstacles'] = details
+    # FlightRecorder's total event cap is 4096 bytes. Leave headroom for its
+    # source/timestamp envelope instead of losing all structured detail there.
+    while len(json.dumps(result,ensure_ascii=False).encode('utf-8')) > 3072 and result['text']:
+        result['text'] = result['text'][:len(result['text'])//2]
+        result['text_truncated'] = True
+    return result
 
 
 def finite_values(values):
@@ -50,6 +100,7 @@ class ControlHistory:
         self.latest_odom = None
         self.capped_until = {}
         self.statuses = {}
+        self.structured_statuses = {}
         self.plan = None
         self.grid = None
         self.grid_poses = {}
@@ -85,6 +136,11 @@ class ControlHistory:
             self._append('odom', self.odometry, (now, values), now)
 
     def status(self, name, value, now):
+        details = (structured_status(value, GUARD_STATUS_MARKER) if name == 'control' else
+                   structured_status(value) if name == 'obstacle_status' else None)
+        if details is not None:
+            key = 'corridor_guard' if name == 'control' else 'ground_obstacles'
+            self.structured_statuses[key] = (now, details)
         value = str(value)[:MAX_STATUS_CHARS]
         self.statuses[name] = (now, value)
         if name != 'operator':
@@ -235,7 +291,12 @@ class ControlHistory:
         if plan is not None:
             plan['receipt_age_s'] = age(now, plan.pop('received'))
             plan['fresh'] = plan['receipt_age_s'] <= 3.0
-        return dict(reason=reason, window_s=self.window, route=self.route.copy(),
+        structured = {name: dict(available=name in self.structured_statuses,
+            receipt_age_s=age(now,self.structured_statuses[name][0]) if name in self.structured_statuses else None,
+            fresh=name in self.structured_statuses and age(now,self.structured_statuses[name][0]) <= 3.,
+            **(self.structured_statuses[name][1] if name in self.structured_statuses else {}))
+            for name in ('ground_obstacles','corridor_guard')}
+        return dict(reason=reason, window_s=self.window, route=self.route.copy(), **structured,
             commands={name: self._command_summary(name, now) for name in self.commands},
             odometry=odom, local_costmap=self._grid_summary(now, ros_now, odom), plan=plan,
             latest={name: dict(available=name in self.statuses,
@@ -244,7 +305,7 @@ class ControlHistory:
                     text=self.statuses[name][1] if name in self.statuses else None)
                     for name, limit in (('control', 3.0), ('localization_valid', 0.5),
                                         ('localization_state', 0.5), ('startup', self.window),
-                                        ('operator', self.window))})
+                                        ('operator', self.window), ('obstacle_status', 3.0))})
 
 
 def no_motion_observation(history, now, ros_now, active_since):
@@ -365,6 +426,8 @@ def create_node(session_dir=None):
             self.create_subscription(String, '/operator/status', self.on_operator, retained)
             self.create_subscription(String, '/navigation/startup_status', lambda msg:
                 self.on_status('startup', msg.data), retained)
+            self.create_subscription(String, '/navigation/obstacle_status', lambda msg:
+                self.on_status('obstacle_status', msg.data), qos_profile_sensor_data)
             self.create_subscription(Path, '/plan', self.on_plan, qos_profile_sensor_data)
             self.create_subscription(OccupancyGrid, '/local_costmap/costmap', self.on_grid,
                                      qos_profile_sensor_data)
@@ -430,7 +493,7 @@ def create_node(session_dir=None):
 
         def graph_snapshot(self):
             graph = {}
-            for topic in ('/cmd_vel_nav', '/cmd_vel', '/odom', '/plan'):
+            for topic in ('/cmd_vel_nav', '/cmd_vel', '/odom', '/plan', '/navigation/obstacle_status'):
                 entry = {}
                 for direction, method in (('publishers', self.get_publishers_info_by_topic),
                                           ('subscribers', self.get_subscriptions_info_by_topic)):
@@ -486,7 +549,7 @@ def create_node(session_dir=None):
         def on_status(self, name, value):
             now, _ = self.now_values()
             self.history.status(name, value, now)
-            self.recorder.observe(name, dict(text=value[:MAX_STATUS_CHARS]), now)
+            self.recorder.observe(name, status_event(name,value), now)
             if name == 'startup' and ('failed' in value.lower() or 'failure' in value.lower()):
                 self.trigger('startup_failed', value, '/navigation/startup_status')
 

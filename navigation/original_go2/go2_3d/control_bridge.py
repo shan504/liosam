@@ -211,6 +211,10 @@ class LocalizedBridge(Go2EduBridge):
                  f'latest_mapper_{self.localization_state}')
         if self.corridor is not None:
             text += '; corridor=' + self.corridor.reason
+            # A success between status ticks must not hide the rejection that
+            # just triggered StopMove. The guard keeps bounded geometric proof.
+            text += '; corridor_diagnostics=' + json.dumps(
+                self.corridor.diagnostics(now), separators=(',', ':'), allow_nan=False)
         # Receipt ages above are not acquisition/header ages. Keep both plus
         # raw/converted stamps so clock bias cannot masquerade as stale data.
         text += '; sensor_clock='+json.dumps(self.clock_map.status(), separators=(',', ':'))

@@ -96,9 +96,12 @@ class RecordedBodyRasterTests(unittest.TestCase):
                     nav['origin'] = list(map(float, nav['origin']))
                     (directory/'nav.yaml').write_text(yaml.safe_dump(nav))
                     export_boundary(directory, body, body_cells=body)
-                    mask = read_pgm(directory/'corridor_keepout.pgm')
+                    nav=yaml.safe_load((directory/'nav.yaml').read_text())
+                    lower=np.rint(np.asarray(nav['origin'][:2])/.05).astype(int)
+                    mask = read_pgm(directory/'corridor_core.pgm')
                     grid = read_pgm(directory/'nav.pgm')
                     try:
+                        height,width=mask.shape
                         allowed = set(map(tuple, np.column_stack(np.nonzero(mask[::-1] < 100))[:, ::-1]+lower))
                         self.assertTrue(body < allowed)
                         # Body recording stays exact; only the exported

@@ -70,31 +70,51 @@ class RecordedBodyClearance(unittest.TestCase):
                         validate_boundary(directory, {'corridor_boundary': descriptor})
                         nav = yaml.safe_load((directory/'nav.yaml').read_text())
                         lower = np.rint(np.array(nav['origin'][:2])/.05).astype(int)
-                        np.testing.assert_array_equal(lower, old_lower-3)
+                        # The unchanged 15 cm body core is now accompanied
+                        # by a separately authorized 1 m outer buffer.
+                        np.testing.assert_array_equal(lower, old_lower-23)
                         mask = read_pgm(directory/'corridor_keepout.pgm')
+                        core = read_pgm(directory/'corridor_core.pgm')
                         static = read_pgm(directory/'nav.pgm')
                         try:
-                            self.assertEqual(mask.shape, (9, 10))
+                            self.assertEqual(mask.shape, (49, 50))
+                            self.assertEqual(core.shape, mask.shape)
+                            self.assertEqual(descriptor['body_clearance_m'], .15)
+                            self.assertEqual(descriptor['buffer_width_m'], 1.)
                             np.testing.assert_array_equal(static, np.where(mask == 0, 254, 0))
                             y, x = np.nonzero(mask[::-1] == 0)
                             exported = set(map(tuple, np.column_stack((x, y))+lower))
-                            expected = set(allowed)
+                            y, x = np.nonzero(core[::-1] == 0)
+                            exported_core = set(map(tuple, np.column_stack((x, y))+lower))
+                            expected_core = set(allowed)
                             # Geometric radius in world metres, independent
                             # of image row reversal and old/new origin offsets.
                             for col in range(10):
                                 for row in range(9):
-                                    candidate = lower+[col, row]
+                                    candidate = old_lower-3+[col, row]
                                     if any(np.linalg.norm((candidate-np.array(p))*.05) <= .150000001
                                            for p in body):
-                                        expected.add(tuple(candidate))
+                                        expected_core.add(tuple(candidate))
+                            self.assertEqual(exported_core, expected_core)
+                            # Check the separate outer permissions against
+                            # direct physical distances, not the production
+                            # row-block distance-transform implementation.
+                            core_centres = np.asarray(list(expected_core))
+                            expected = set()
+                            for row, col in np.ndindex(mask.shape):
+                                candidate = lower+[col, row]
+                                distance = np.linalg.norm((core_centres-candidate)*.05, axis=1).min()
+                                if distance <= 1.000000001:
+                                    expected.add(tuple(candidate))
                             self.assertEqual(exported, expected)
                             with np.load(directory/'observed_free.npz') as archive:
                                 self.assertEqual(set(map(tuple, archive['cells'])), expected)
-                            self.assertTrue(all(tuple(np.array(p)+[dx, dy]) in exported
+                            self.assertTrue(all(tuple(np.array(p)+[dx, dy]) in exported_core
                                                 for p in body for dx, dy in
                                                 ((-3, 0), (3, 0), (0, -3), (0, 3))))
                         finally:
                             mask._mmap.close()
+                            core._mmap.close()
                             static._mmap.close()
 
     def test_reported_edge_strip_and_small_pose_jitter_free_on_two_map_origins(self):
@@ -119,13 +139,16 @@ class RecordedBodyClearance(unittest.TestCase):
                     self.assertEqual(len(edges-allowed), 6)
 
                     directory = Path(tmp)/name
-                    origin = make_grid(directory, offset)
+                    make_grid(directory, offset)
                     descriptor = export_boundary(directory, allowed, body_cells=body)
                     validate_boundary(directory, {'corridor_boundary': descriptor})
+                    origin = yaml.safe_load((directory/'nav.yaml').read_text())['origin'][:2]
                     mask = read_pgm(directory/'corridor_keepout.pgm')
+                    core = read_pgm(directory/'corridor_core.pgm')
                     static = read_pgm(directory/'nav.pgm')
                     try:
                         grid = BoundaryGrid(np.array(mask[::-1] == 0), .05, origin)
+                        core_grid = BoundaryGrid(np.array(core[::-1] == 0), .05, origin)
                         np.testing.assert_array_equal(static[::-1][grid.allowed], 254)
                         np.testing.assert_array_equal(static[::-1][~grid.allowed], 0)
                         # The exact collision snapshot and modest restart pose
@@ -134,13 +157,19 @@ class RecordedBodyClearance(unittest.TestCase):
                                                         (-.02, -.02, -3.)]:
                             center = actual_center + turn @ [forward, lateral]
                             heading = yaw+math.radians(angle)
+                            self.assertTrue(core_grid.footprint_allowed(*center, heading))
                             self.assertTrue(grid.footprint_allowed(*center, heading))
                             polygon = PADDED_FOOTPRINT @ rotation(heading).T + center
                             edge_centers = (dwb_edge_cells(polygon, .05)+.5)*.05
+                            self.assertTrue(core_grid.contains(edge_centers).all())
                             self.assertTrue(grid.contains(edge_centers).all())
-                        # Body-only clearance does not enlarge the 1m forward
-                        # strip, open a field behind it, or bless the whole map.
-                        forbidden = (np.array([[-.25, .65], [1., .70], [-1., 0.]]) @
+                        # Body-only core is unchanged. These locations became
+                        # permitted only through the new, separate 1 m buffer.
+                        shoulder = (np.array([[-.25, .65], [1., .70], [-1., 0.]]) @
+                                     turn.T + recorded_center)
+                        self.assertFalse(core_grid.contains(shoulder).any())
+                        self.assertTrue(grid.contains(shoulder).all())
+                        forbidden = (np.array([[-2., 0.], [1., 1.7]]) @
                                      turn.T + recorded_center)
                         self.assertFalse(grid.contains(forbidden).any())
                         # A live marking still wins the max merge inside the
@@ -152,6 +181,7 @@ class RecordedBodyClearance(unittest.TestCase):
                         self.assertEqual(merged[position], 254)
                     finally:
                         mask._mmap.close()
+                        core._mmap.close()
                         static._mmap.close()
 
     def test_boundary_reexport_reuses_core_geometry_for_both_map_formats(self):

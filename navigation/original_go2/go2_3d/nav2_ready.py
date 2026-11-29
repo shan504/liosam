@@ -10,7 +10,8 @@ from nav2_msgs.srv import ManageLifecycleNodes
 from nav2_msgs.msg import CostmapFilterInfo
 from nav_msgs.msg import OccupancyGrid
 from tf2_ros import Buffer,TransformListener,TransformException
-from corridor_boundary import BoundaryGrid,validate_filter_info,MASK_TOPIC,INFO_TOPIC
+from corridor_boundary import (BoundaryGrid,validate_filter_info,validate_preference_message,
+    MASK_TOPIC,INFO_TOPIC,PREFERENCE_TOPIC,PREFERENCE_INFO_TOPIC)
 
 
 class Nav2Ready(Node):
@@ -22,6 +23,9 @@ class Nav2Ready(Node):
         self.wait_reason,self.wait_reported = None,0.0
         self.corridor,self.corridor_info = None,False
         self.corridor_error = 'waiting for corridor mask and keepout filter info'
+        self.preference_message,self.preference_info = None,False
+        self.preference_ready = False
+        self.preference_error = 'waiting for global road preference mask and filter info'
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer,self)
         self.client = self.create_client(ManageLifecycleNodes,'/lifecycle_manager_navigation/manage_nodes')
@@ -32,6 +36,8 @@ class Nav2Ready(Node):
         retained = QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(OccupancyGrid,MASK_TOPIC,self.on_corridor,retained)
         self.create_subscription(CostmapFilterInfo,INFO_TOPIC,self.on_corridor_info,retained)
+        self.create_subscription(OccupancyGrid,PREFERENCE_TOPIC,self.on_preference,retained)
+        self.create_subscription(CostmapFilterInfo,PREFERENCE_INFO_TOPIC,self.on_preference_info,retained)
         self.create_timer(0.1,self.tick)
         self.report('Waiting for accepted GICP and map TF; Nav2 lifecycle startup deferred')
 
@@ -51,6 +57,7 @@ class Nav2Ready(Node):
         except (ValueError,TypeError) as error:
             self.corridor = None
             self.corridor_error = str(error)
+        self.check_preference()
 
     def on_corridor_info(self,msg):
         try:
@@ -58,6 +65,26 @@ class Nav2Ready(Node):
         except (ValueError,TypeError) as error:
             self.corridor_info = False
             self.corridor_error = str(error)
+
+    def check_preference(self):
+        self.preference_ready = False
+        if self.corridor is None or self.preference_message is None:
+            return
+        try:
+            self.preference_ready = validate_preference_message(self.preference_message,self.corridor)
+        except (ValueError,TypeError) as error:
+            self.preference_error = str(error)
+
+    def on_preference(self,msg):
+        self.preference_message = msg
+        self.check_preference()
+
+    def on_preference_info(self,msg):
+        try:
+            self.preference_info = validate_filter_info(msg,PREFERENCE_TOPIC)
+        except (ValueError,TypeError) as error:
+            self.preference_info = False
+            self.preference_error = str(error)
 
     def localization_wait(self,now):
         if self.received is None:
@@ -89,6 +116,10 @@ class Nav2Ready(Node):
         if self.corridor is None or not self.corridor_info:
             self.ready_since = None
             self.waiting('corridor_boundary','Nav2 waiting: '+self.corridor_error)
+            return
+        if not self.preference_ready or not self.preference_info:
+            self.ready_since = None
+            self.waiting('corridor_preference','Nav2 waiting: '+self.preference_error)
             return
         ready = self.valid and self.received is not None and now-self.received<0.5
         reason,text = self.localization_wait(now)
