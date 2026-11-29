@@ -4,8 +4,11 @@ import argparse
 import csv
 import fcntl
 import hashlib
+import inspect
 import json
 import math
+import os
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -53,16 +56,25 @@ class Progress:
             self.last = now
 
 
-def cache_key(version, inputs):
+def cache_key(version, inputs, *, geometry_only=False):
     digest = hashlib.sha256()
+    digest.update(b'go2-prepared-geometry-v1' if geometry_only else b'go2-navigation-cache-v2')
     # The container always sees /map_source. Include actual per-version input
     # identities and the original grid policy used to generate the cached map.
-    for path in [Path(__file__), HERE / 'prepare_map.py', HERE / 'corridor_reference.py',
+    dependencies = [Path(__file__), HERE / 'prepare_map.py', HERE / 'corridor_reference.py',
                  NOETIC / 'surveyed_corridor.py', NOETIC / 'corridor_export.py',
                  *[GO2 / p for p in ('geometry.py', 'grid_io.py', 'ground.py', 'terrain.py', 'live_ground.py', 'denoise.py',
-                                     'free_space.py', 'navigation_grid.py', 'corridor_boundary.py',
+                                     'free_space.py', 'navigation_grid.py',
                                      'navigation_grid.yaml', 'navigation_filter.yaml', 'map_start.py',
-                                     'mapping_store.py', 'gicp_dense.yaml')]]:
+                                     'mapping_store.py', 'gicp_dense.yaml')]]
+    if geometry_only:
+        # Only these boundary primitives contribute to the expensive geometry.
+        # Gradient/export-policy fixes must not reaggregate millions of points.
+        digest.update(inspect.getsource(polygon_cells).encode())
+        digest.update(PADDED_FOOTPRINT.tobytes())
+    else:
+        dependencies.append(GO2/'corridor_boundary.py')
+    for path in dependencies:
         digest.update(path.read_bytes())
     for name in inputs:
         path = version / name
@@ -72,7 +84,7 @@ def cache_key(version, inputs):
                                 stat.st_mtime_ns, stat.st_ctime_ns)).encode())
     if (version / 'SHA256SUMS').is_file():
         digest.update((version / 'SHA256SUMS').read_bytes())
-    return 'original-go2-' + digest.hexdigest()[:24]
+    return ('original-go2-core-' if geometry_only else 'original-go2-') + digest.hexdigest()[:24]
 
 
 def export_grid(chunks, grid, directory, policy, model, surveyed_free=None):
@@ -350,7 +362,7 @@ def recorded_body_cells(keyframes, scans, survey, ground, mount, resolution):
     return cells
 
 
-def trace_archive(version, dest, manifest, files, require_corridor=True):
+def trace_archive(version, dest, manifest, files, require_corridor=True, *, defer_boundary=False):
     source = manifest['dense']['frame_id'].strip('/')
     ground, mount, sensor = transforms(version, source)
     survey, _ = survey_contract(version, manifest)
@@ -489,7 +501,12 @@ def trace_archive(version, dest, manifest, files, require_corridor=True):
             retained = write_voxel_map(db, dest/'map.pcd', voxel)
     print('正在按原规则去除导航栅格孤立噪点……', file=sys.stderr, flush=True)
     report = clean_directory(dest, free_support=lambda xy: observed_free_support(grid, xy))
-    boundary = export_boundary(dest, allowed_cells, body_cells=body_cells) if require_corridor else None
+    if defer_boundary:
+        np.savez_compressed(dest/'corridor_cells.npz',
+            allowed=np.asarray(list(allowed_cells),dtype=np.int64).reshape(-1,2),
+            body=np.asarray(list(body_cells),dtype=np.int64).reshape(-1,2))
+    boundary = (export_boundary(dest, allowed_cells, body_cells=body_cells)
+                if require_corridor and not defer_boundary else None)
     name = map_name(manifest.get('name', Path(files[0]).stem))
     metadata = dict(frame_id='map', map_type='lio_sam', point_count=retained, source_point_count=n,
                     pc_geometry=geometry_kind,
@@ -515,6 +532,43 @@ def trace_archive(version, dest, manifest, files, require_corridor=True):
     print(f'原始回波 {n}，定位地图 {retained} 个体素（{voxel:g} m）', file=sys.stderr, flush=True)
 
 
+def checkpoint_cells(directory, key, require_corridor):
+    """Validate a completed conversion before reusing it after a late failure."""
+    directory = Path(directory)
+    marker = read_json(directory/'conversion_complete.json')
+    if (marker.get('version') != 1 or marker.get('key') != key or
+            marker.get('require_corridor') is not require_corridor):
+        raise ValueError(f'地图转换缓存完成标记无效：{directory}')
+    validate_bundle(directory)
+    metadata = yaml.safe_load((directory/'metadata.yaml').read_text())
+    if len(point_array(directory/'map.pcd')) != metadata['point_count']:
+        raise ValueError(f'地图转换缓存点数不完整：{directory}')
+    if load_terrain(directory, metadata) is None or not (directory/'observed_free.npz').is_file():
+        raise ValueError(f'地图转换缓存地形或通行依据不完整：{directory}')
+    cell_file = directory/'corridor_cells.npz'
+    if hashlib.sha256(cell_file.read_bytes()).hexdigest() != marker.get('cells_sha256'):
+        raise ValueError(f'地图转换缓存通行带校验失败：{directory}')
+    with np.load(cell_file,allow_pickle=False) as archive:
+        cells = [archive[name] for name in ('allowed','body')]
+    if any(value.ndim != 2 or value.shape[1] != 2 or value.dtype != np.int64 for value in cells):
+        raise ValueError(f'地图转换缓存通行带格式无效：{directory}')
+    if require_corridor and not len(cells[0]):
+        raise ValueError(f'地图转换缓存没有已确认通行带：{directory}')
+    return cells
+
+
+def copy_conversion(source, destination):
+    """Share only immutable geometry; boundary export gets private mutable grids."""
+    immutable = {'map.pcd','terrain.npz','road_reference.npz','surveyed_corridor.json'}
+    def copy_file(src,dst):
+        if Path(src).name in immutable:
+            os.link(src,dst)
+            return dst
+        return shutil.copy2(src,dst)
+    shutil.copytree(source,destination,copy_function=copy_file,
+                    ignore=shutil.ignore_patterns('conversion_complete.json','corridor_cells.npz'))
+
+
 def prepare(version, cache, require_corridor=True):
     version = Path(version).resolve(strict=True)
     cache = Path(cache).resolve()
@@ -525,14 +579,18 @@ def prepare(version, cache, require_corridor=True):
     if any(not isinstance(v, str) or not v or v != Path(v).name or v in ('.', '..') for v in files):
         raise ValueError('地图清单包含无效的输入文件名')
     survey, survey_files = survey_contract(version, manifest)
-    key = cache_key(version, files + survey_files + ['manifest.json', 'live/reference_transforms.json',
+    inputs = files + survey_files + ['manifest.json', 'live/reference_transforms.json',
                                       'live/body_from_lidar.json', 'calibration/floor.json',
-                                      'calibration/body_from_lidar.json'])
+                                      'calibration/body_from_lidar.json']
+    key = cache_key(version, inputs)
+    conversion_key = cache_key(version, inputs, geometry_only=True)
     # Keep explicit geometry-only offline work separate from executable navigation caches.
     if not require_corridor:
         key += '-geometry-only'
+        conversion_key += '-geometry-only'
     cache.mkdir(parents=True, exist_ok=True)
     output = cache / key
+    conversion = cache / conversion_key
     with (cache / '.prepare.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if output.exists():
@@ -554,12 +612,33 @@ def prepare(version, cache, require_corridor=True):
                     raise ValueError(f'导航缓存通行带与源地图不一致: {output}')
             print(f'复用已完成的导航地图缓存：{output.name}', file=sys.stderr, flush=True)
             return output
-        print('正在适配点云坐标，并使用原 Go2 的实测通行栅格和去噪策略生成导航地图……',
-              file=sys.stderr, flush=True)
+        if conversion.exists():
+            cells = checkpoint_cells(conversion,conversion_key,require_corridor)
+            print(f'复用已完成的地图转换缓存：{conversion.name}；只完成后续导航边界。',
+                  file=sys.stderr,flush=True)
+        else:
+            print('正在适配点云坐标，并使用原 Go2 的实测通行栅格和去噪策略生成导航地图……',
+                  file=sys.stderr, flush=True)
+            with tempfile.TemporaryDirectory(dir=cache,prefix='.converting-go2-') as tmp:
+                converted = Path(tmp)/'ready'
+                converted.mkdir()
+                trace_archive(version,converted,manifest,files,require_corridor=require_corridor,
+                              defer_boundary=True)
+                marker = dict(version=1,key=conversion_key,require_corridor=require_corridor,
+                    cells_sha256=hashlib.sha256((converted/'corridor_cells.npz').read_bytes()).hexdigest())
+                (converted/'conversion_complete.json').write_text(json.dumps(marker)+'\n')
+                cells = checkpoint_cells(converted,conversion_key,require_corridor)
+                converted.rename(conversion)
+            print('地图转换缓存已保存；后续步骤失败也无需重新聚合、写入定位点云。',
+                  file=sys.stderr,flush=True)
+        print('正在从转换缓存生成通行带边界和导航代价……',file=sys.stderr,flush=True)
         with tempfile.TemporaryDirectory(dir=cache, prefix='.preparing-go2-') as tmp:
             stage = Path(tmp) / 'ready'
-            stage.mkdir()
-            trace_archive(version, stage, manifest, files, require_corridor=require_corridor)
+            copy_conversion(conversion,stage)
+            if require_corridor:
+                metadata = yaml.safe_load((stage/'metadata.yaml').read_text())
+                metadata['corridor_boundary'] = export_boundary(stage,cells[0],body_cells=cells[1])
+                (stage/'metadata.yaml').write_text(yaml.safe_dump(metadata))
             validate_bundle(stage)
             load_terrain(stage, yaml.safe_load((stage/'metadata.yaml').read_text()))
             if require_corridor:

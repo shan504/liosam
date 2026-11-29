@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import numpy as np
+from prepare_map import quaternion
 
 
 def pose_matrix(position, quaternion):
@@ -67,7 +68,6 @@ def main():
     from nav2_msgs.action import ComputePathToPose
     from std_msgs.msg import Bool,String
     from tf2_ros import TransformBroadcaster
-    from scipy.spatial.transform import Rotation
 
     class Inputs(Node):
         def __init__(self):
@@ -100,7 +100,7 @@ def main():
                 pose=np.array(self.seed['matrix']);initial=PoseWithCovarianceStamped()
                 initial.header.frame_id='map';initial.header.stamp=msg.header.stamp
                 initial.pose.pose.position.x,initial.pose.pose.position.y,initial.pose.pose.position.z=map(float,pose[:3,3])
-                rotation=Rotation.from_matrix(pose[:3,:3]).as_quat()
+                rotation=quaternion(pose[:3,:3])
                 initial.pose.pose.orientation.x,initial.pose.pose.orientation.y,initial.pose.pose.orientation.z,initial.pose.pose.orientation.w=map(float,rotation)
                 initial.pose.covariance[0]=initial.pose.covariance[7]=.04;initial.pose.covariance[35]=.03
                 self.initial.publish(initial);self.seed=None

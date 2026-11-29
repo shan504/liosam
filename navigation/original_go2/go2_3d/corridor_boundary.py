@@ -123,6 +123,31 @@ def _hash(path):
     return digest.hexdigest()
 
 
+def _bounded_obstacle_distance(supported, limit):
+    """Exact Euclidean cell distance up to limit, using only existing NumPy.
+
+    A row's nearest forbidden column is found with two cumulative scans. The
+    minimum of those squared horizontal distances plus each row offset squared
+    is the 2D Euclidean distance. Rows farther than limit cannot improve a
+    clipped result. This avoids an optional SciPy import late in map export.
+    """
+    supported = np.pad(supported, 1, constant_values=False)
+    height, width = supported.shape
+    columns = np.arange(width, dtype=np.int64)[None, :]
+    left = np.maximum.accumulate(np.where(supported, -width, columns), axis=1)
+    right = np.minimum.accumulate(np.where(supported, 2*width, columns)[:, ::-1],
+                                  axis=1)[:, ::-1]
+    horizontal = np.minimum(np.minimum(columns-left, right-columns), limit).astype(float)
+    horizontal *= horizontal
+    squared = horizontal.copy()
+    for offset in range(1, min(limit, height-1)+1):
+        np.minimum(squared[offset:], horizontal[:-offset] + offset*offset,
+                   out=squared[offset:])
+        np.minimum(squared[:-offset], horizontal[offset:] + offset*offset,
+                   out=squared[:-offset])
+    return np.sqrt(squared[1:-1, 1:-1])
+
+
 def center_preference(mask, resolution):
     """Graded keepout costs in bounded tiles; no erosion of the allowed road.
 
@@ -131,8 +156,12 @@ def center_preference(mask, resolution):
     nonlethal; 100 alone defines the exact containment boundary. This is only a
     road-edge preference, not a second inflation layer around live obstacles.
     """
-    from scipy.ndimage import distance_transform_edt
     radius = .50
+    if not math.isfinite(resolution) or resolution <= 0:
+        raise ValueError('Corridor resolution must be finite and positive')
+    # Distances beyond the influence radius produce the same zero cost. Include
+    # the half-cell boundary correction before choosing the exact-distance cap.
+    distance_limit = math.ceil(radius/resolution + .5)
     body_clearance = float(np.min(np.max(np.abs(PADDED_FOOTPRINT),axis=0)))
     halo = math.ceil(radius/resolution)+2
     height,width = mask.shape
@@ -141,7 +170,7 @@ def center_preference(mask, resolution):
         last = min(height,first+block)
         lo,hi = max(0,first-halo),min(height,last+halo)
         supported = np.asarray(mask[lo:hi] < 100)
-        distance = distance_transform_edt(np.pad(supported,1,constant_values=False))[1:-1,1:-1]
+        distance = _bounded_obstacle_distance(supported, distance_limit)
         distance = np.maximum(0.,distance*resolution-.5*resolution)
         fraction = np.clip((radius-distance)/(radius-body_clearance),0.,1.)
         costs = np.rint(99*fraction**2).astype('u1')
