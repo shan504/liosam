@@ -144,9 +144,41 @@ class TerrainModel:
                        json.loads(str(data['statistics'])))
 
 
-def load_terrain(directory, metadata):
-    """Load an explicit terrain contract; absent legacy metadata returns None."""
-    descriptor = metadata.get('terrain_model')
+class GroundWithRoadReference:
+    """Measured cells win; only an explicit surveyed road supplies fallback.
+
+    Keep the two native lattices instead of expanding every coarse measured
+    cell into dozens of fine road cells. The road reference is not additional
+    measured-ground evidence and must never itself create free observations.
+    """
+    def __init__(self, measured, road):
+        if not isinstance(measured, TerrainModel) or not isinstance(road, TerrainModel):
+            raise ValueError('Ground composition requires measured and road models')
+        if road.statistics.get('evidence') != 'operator_trajectory_reference':
+            raise ValueError('Ground fallback must be an explicit surveyed road reference')
+        self.measured, self.road = measured, road
+        self.statistics = dict(measured.statistics, road_reference_cells=len(road.cells),
+                               road_reference_is_measured=False)
+
+    def height_at(self, xy):
+        xy = _points(xy, 2)
+        z, supported = self.measured.height_at(xy)
+        rows = np.flatnonzero(~supported)
+        if len(rows):
+            fallback, known = self.road.height_at(xy[rows])
+            z[rows[known]], supported[rows[known]] = fallback[known], True
+        return z, supported
+
+    def evaluate(self, points):
+        points = _points(points, 3)
+        z, supported = self.height_at(points[:, :2])
+        supported &= np.isfinite(points[:, 2])
+        heights = points[:, 2] - z
+        heights[~supported] = np.nan
+        return heights, supported
+
+
+def _load_descriptor(directory, descriptor):
     if descriptor is None:
         return None
     if not isinstance(descriptor, dict) or descriptor.get('version') != VERSION:
@@ -159,6 +191,18 @@ def load_terrain(directory, metadata):
     if path.parent != directory:
         raise ValueError('Terrain model file escapes its map bundle')
     return TerrainModel.load(path)
+
+
+def load_terrain(directory, metadata):
+    """Load measured ground and an optional, separately labelled road reference."""
+    measured = _load_descriptor(directory, metadata.get('terrain_model'))
+    road_descriptor = metadata.get('road_reference_model')
+    if road_descriptor is None:
+        return measured
+    if measured is None:
+        raise ValueError('Road fallback requires a primary ground model')
+    road = _load_descriptor(directory, road_descriptor)
+    return GroundWithRoadReference(measured, road)
 
 
 def _accumulate(db, points, p):

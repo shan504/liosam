@@ -50,7 +50,7 @@
           "frameLocked": false
         },
         "/map_cloud": {
-          "visible": true,
+          "visible": false,
           "pointSize": 1.0,
           "colorMode": "colormap",
           "colorField": "z",
@@ -177,7 +177,7 @@
           "maxValue": 3.5
         },
         "/navigation/display/map_obstacles": {
-          "visible": false,
+          "visible": true,
           "pointSize": 1,
           "colorMode": "colormap",
           "colorMap": "turbo",

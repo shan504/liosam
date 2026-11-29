@@ -54,14 +54,14 @@ class SharedFoxgloveLayout(unittest.TestCase):
                     self.assertTrue(view["topics"][topic]["visible"], topic)
                 self.assertFalse(view["topics"]["/registered_cloud"]["visible"])
 
-    def test_environment_view_keeps_full_3d_geometry_above_subtle_map(self):
+    def test_environment_view_shows_ground_filtered_3d_geometry_above_subtle_map(self):
         view, = [view for view in self.panels["3D"] if view["publish"]["type"] == "pose_estimate"]
         topics = view["topics"]
-        self.assertTrue(topics["/map_cloud"]["visible"])
-        self.assertEqual(topics["/map_cloud"]["colorMode"], "colormap")
+        self.assertFalse(topics["/map_cloud"]["visible"])
+        self.assertTrue(topics["/navigation/display/map_obstacles"]["visible"])
+        self.assertEqual(topics["/navigation/display/map_obstacles"]["colorMode"], "colormap")
         self.assertLessEqual(topics["/map"]["alpha"], .2)
-        for topic in ("/navigation/display/map_obstacles", "/global_costmap/costmap",
-                      "/local_costmap/costmap"):
+        for topic in ("/global_costmap/costmap", "/local_costmap/costmap"):
             self.assertFalse(topics[topic]["visible"], topic)
 
     def test_goal_view_exposes_roads_costmaps_and_both_paths(self):

@@ -17,9 +17,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'navigation'))
 from obstacle_view import obstacle_mask
 from dense_map import cell_ids, geometry, hashes
-from corridor_export import load_corridor_document
+from corridor_export import load_corridor_document, snapshot_document
 from corridor_recorder import pose_matrix
-from surveyed_corridor import CorridorIndex
+from surveyed_corridor import index_from_document
+from mapping_ground import body_positions, fit_snapshot, obstacle_selection, standing_height
 
 GLOBAL = "/go2_visual/dense_map"
 REGISTERED = "/lio_sam/mapping/cloud_registered_raw"
@@ -59,13 +60,15 @@ def detail_mask(heights, ground_band):
     return obstacle_mask(heights) & (heights >= ground_band)
 
 
-def local_cloud(clouds, center, ground_band, limit=CAP):
+def local_cloud(clouds, center, ground_band, limit=CAP, ground=None, *, require_measured=False):
     chunks = []
     for p in clouds:
         delta = p[:, :3]-center
         d2 = np.einsum('ij,ij->i', delta, delta)
         inside = np.isfinite(d2) & (d2 <= RADIUS**2)
-        inside &= detail_mask(p[:, 2], ground_band)
+        inside &= (obstacle_selection(p[:, :3], ground, max(.10, ground_band))
+                   if ground is not None or require_measured
+                   else detail_mask(p[:, 2], ground_band))
         if inside.any():
             chunks.append(p[inside])
     if not chunks:
@@ -96,6 +99,7 @@ class Window:
         self.conn = sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True, timeout=.3)
         self.conn.execute('PRAGMA query_only=ON')
         self.frames = {}
+        self.ground_state = 'waiting_for_calibration'
 
     def close(self):
         self.conn.close()
@@ -130,12 +134,45 @@ class Window:
             # This view reads raw historical scans, not the dense publisher's
             # already filtered points. Read corridor events and optimized poses
             # in the same transaction, so a loop closure cannot mix versions.
-            document = load_corridor_document(db, frame)
+            snapshot_poses = {t: json.loads(encoded) for t, encoded in
+                              db.execute('SELECT stamp,pose FROM poses ORDER BY stamp')}
+            document = load_corridor_document(db, frame, snapshot_poses)
+            marker = db.execute("SELECT value FROM meta WHERE name='surveyed_corridor'").fetchone()
+            mount = json.loads(marker[0]).get('mount') if marker is not None else None
+            if mount is not None and document is not None and document['poses']:
+                try:
+                    document = snapshot_document(db, snapshot_poses, frame, pose_matrix(tf),
+                        pose_matrix(mount['xyz'] + mount['xyzw']), events=document['poses'])
+                except (ValueError, TypeError, KeyError):
+                    # Invalid/absent calibration does not invent a connecting
+                    # strip. Keep the known discrete rectangles until ready.
+                    pass
             corridor = None
             if document is not None and document['poses']:
                 ground_from_source = pose_matrix(tf)
-                corridor = CorridorIndex([ground_from_source @ np.asarray(event['body_pose'])
-                                          for event in document['poses']])
+                corridor = index_from_document(document, ground_from_source)
+            # These priors belong to this corrected snapshot, not to the live
+            # robot's present height. Read mount and first keyframe in the same
+            # transaction; the archive is never changed by display processing.
+            first_pose = db.execute('SELECT pose FROM poses ORDER BY stamp LIMIT 1').fetchone()
+            bodies = []
+            body_height = None
+            if mount is not None and first_pose is not None:
+                try:
+                    ground_from_source = pose_matrix(tf)
+                    body_height = standing_height(ground_from_source,
+                        pose_matrix(json.loads(first_pose[0])), mount)
+                    bodies = body_positions(ground_from_source,
+                        [pose_matrix(json.loads(row[2])) for row in rows], mount)
+                    if document is not None:
+                        first_stamp, last_stamp = rows[-1][0], rows[0][0]
+                        measured = [(ground_from_source @ np.asarray(event['body_pose']))[:3, 3]
+                            for event in document['poses'] if first_stamp <= event['stamp_ns'] <= last_stamp]
+                        if measured:
+                            bodies = np.vstack((bodies, measured))
+                except (ValueError, TypeError, KeyError) as exc:
+                    self.ground_state = 'calibration_unavailable: ' + str(exc)
+                    body_height = None
         finally:
             db.rollback()  # release the short read transaction (including on errors)
         self.frames = cache
@@ -146,13 +183,20 @@ class Window:
                 center_xyz = live_pose[2]
         center = rg@np.asarray(center_xyz)+ug
         clouds = [entry[4] for entry in cache.values()]
+        # Refit the small current window after optimized poses change. Raw
+        # geometry stays untouched; do not apply one current Z to old scans.
+        model = (fit_snapshot(np.concatenate(clouds)[:, :3], bodies, body_height)
+                 if body_height is not None and clouds else None)
+        if body_height is not None:
+            self.ground_state = ('measured_local_ground: %d cells' % len(model.cells)
+                                 if model is not None else 'no_supported_ground')
         if corridor is not None:
             clouds = [points[~corridor.contains(points)] for points in clouds]
-        pts, n, vox = local_cloud(clouds, center, band)
+        pts, n, vox = local_cloud(clouds, center, band, ground=model, require_measured=True)
         return rows[0][0], pts, (len(rows), n, vox)
 
 
-def single_xyzi(msg, band):
+def single_xyzi(msg, band, *, already_filtered=False):
     if msg.header.frame_id.lstrip('/') != FRAME:
         raise ValueError('单帧输入未贴地')
     fields = {f.name: f for f in msg.fields}
@@ -172,7 +216,8 @@ def single_xyzi(msg, band):
             out[:, i] = np.ndarray((msg.height, msg.width), dtype, buffer=msg.data, offset=f.offset,
                                    strides=(msg.row_step, msg.point_step)).reshape(-1)
     valid = np.isfinite(out[:, :3]).all(axis=1)
-    valid &= detail_mask(out[:, 2], band)
+    if not already_filtered:
+        valid &= detail_mask(out[:, 2], band)
     return out[valid]
 
 
@@ -311,13 +356,16 @@ class Worker:
                     t, p, (n, input_n, voxel_n) = window.read(live[-1], set(live), frame, tf, band, pose)
                     hdr = Header(stamp=rospy.Time(t//10**9, t % 10**9), frame_id=FRAME)
                     self.publish(p, hdr)
-                    rospy.loginfo_throttle(12, "局部实测：%d 帧，%.1f m 内 %d 回波，%.0f mm 格 %d，显示 %d 点",
-                                           n, RADIUS, input_n, VOXEL*1000, voxel_n, len(p))
+                    rospy.loginfo_throttle(12, "局部实测：%d 帧，%.1f m 内 %d 回波，%.0f mm 格 %d，显示 %d 点；地面 %s",
+                                           n, RADIUS, input_n, VOXEL*1000, voxel_n, len(p), window.ground_state)
                 except (ValueError, sqlite3.Error, OSError, RuntimeError, self.master_error, xmlrpc.client.Error)+self.tf_errors as exc:
                     rospy.logwarn_throttle(6, "局部多帧暂不可用：%s；有实时贴地扫描时显示单帧", exc)
                     if fallback and begin-fallback[0] < 1.5:
                         try:
-                            self.publish(single_xyzi(fallback[1], band), fallback[1].header)
+                            # FALLBACK is already filtered by the same moving
+                            # ground classifier. An absolute-Z second filter
+                            # would delete downhill obstacles and re-add slopes.
+                            self.publish(single_xyzi(fallback[1], band, already_filtered=True), fallback[1].header)
                         except ValueError as err:
                             rospy.logwarn_throttle(6, '当前贴地单帧不可显示：%s', err)
                 wait = max(.10, 1.3-(time.monotonic()-begin))

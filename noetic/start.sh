@@ -51,7 +51,7 @@ if [[ $mode == go2 ]]; then
 fi
 if [[ $mode != native ]]; then
     files+=("$here/live_detail.sh" "$here/local_detail.py" "$here/motion_watch.py" "$here/model_tf.py"
-            "$here/mapping_obstacles.py"
+            "$here/mapping_obstacles.py" "$here/mapping_ground.py"
             "$HOME/go2_farm_ground/start_ground.sh")
     lio_share=$(rospack find lio_sam)
     files+=("$lio_share/config/paramsLivoxIMU.yaml")
@@ -288,11 +288,11 @@ check_alive() {
         fi
     done
 }
-declare -A progress_lines=([A_front_filter]=0 [E_ground]=0 [F_dense]=0 [G_model]=0 [I_motion]=0)
+declare -A progress_lines=([A_front_filter]=0 [E_ground]=0 [E_obstacles]=0 [F_dense]=0 [G_model]=0 [I_motion]=0)
 declare -A progress_seen=()
 show_progress() {
     local name count line
-    for name in A_front_filter E_ground F_dense G_model I_motion; do
+    for name in A_front_filter E_ground E_obstacles F_dense G_model I_motion; do
         [[ -f $run_dir/$name.log ]] || continue
         count=$(wc -l <"$run_dir/$name.log")
         if (( count > progress_lines[$name] )); then
@@ -306,6 +306,7 @@ show_progress() {
                         ;;
                     I_motion:*) printf '%s\n' "$line" ;;
                     A_front_filter:*) printf '%s\n' "$line" ;;
+                    E_obstacles:*随行地面*) printf '%s\n' "$line" ;;
                     F_dense:*Dense:*scans\ saved*) printf '%s\n' "$line" ;;
                 esac
             done < <(sed -n "$((progress_lines[$name]+1)),${count}p" "$run_dir/$name.log")
@@ -466,7 +467,7 @@ start E_ground /bin/bash "$HOME/go2_farm_ground/start_ground.sh" --height 0.50 \
 motion_pose=/go2_lio/native_lidar_pose
 if [[ $mode == lio ]]; then motion_pose=/lio_sam/mapping/odometry; fi
 start F_dense /usr/bin/python3 -u "$here/dense_map.py" \
-    _surveyed_corridor:=true _corridor_pose_topic:=/lio_sam/mapping/odometry \
+    _surveyed_corridor:=true _defer_corridor_filter:=true _corridor_pose_topic:=/lio_sam/mapping/odometry \
     "_corridor_motion_topic:=$motion_pose" \
     "_archive_dir:=$run_dir/dense" _voxel:=0.015 _fine_voxel:=0.0075 _max_points:=450000 _scan_period:=0.09 _period:=3.5
 echo '新建图启用人工确认通行带：前进时清理机身前方 0～1m、左右各 0.5m 的全部高度点云；保存时清理历史点并记录可通行格。'

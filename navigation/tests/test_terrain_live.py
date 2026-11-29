@@ -237,11 +237,32 @@ class LiveTerrainCallbacks(unittest.TestCase):
                     status=json.loads(pubs['/navigation/obstacle_status'].messages[-1].data)
                     self.assertEqual(status['state'],'publishing_current_obstacles')
                     self.assertGreater(status['measured_ground_points'],len(floor)*.9)
+                    self.assertEqual(status['ground_state'],'current_scan_local_surfaces')
+                    self.assertGreater(status['measured_ground_cells'],0)
+                    self.assertGreater(status['ground_return_points'],len(floor)*.9)
+                    self.assertGreaterEqual(status['ground_processing_s'],0.)
                     self.assertGreaterEqual(status['front_obstacle_points'],1)
                     self.assertEqual(status['source_stamp_ns'],99_900_000_000)
                     node.on_valid(NS(data=False))
                     node.report()
                     self.assertFalse(json.loads(pubs['/navigation/obstacle_status'].messages[-1].data)['localization_valid'])
+
+    def test_slow_ground_fit_never_publishes_an_expired_observation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)
+            (directory/'metadata.yaml').write_text(json.dumps(dict(
+                ground_model=dict(plane=[0,0,1,0]),body_height_above_ground=.327)))
+            module,node,pubs,_,_,current=self.fake_runtime(directory)
+            node.on_valid(NS(data=True))
+            node.receive(message([[1.,0.,.3]],frame='base_link',stamp=(99,900000000)))
+            def slow_fit(*args,**kwargs):
+                current.ns += 1_100_000_000
+                return None
+            with patch.object(module,'measured_ground',side_effect=slow_fit):
+                node.process()
+            self.assertFalse(pubs['/navigation/obstacle_cloud'].messages)
+            self.assertFalse(pubs['/navigation/measured_scan_obstacles'].messages)
+            self.assertEqual(node.state,'scan_expired_during_ground_fit')
 
     def test_display_keeps_all_heights_unknown_and_drops_while_removing_uphill_ground(self):
         import display_cloud

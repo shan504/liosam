@@ -13,6 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dense_map import Archive
 from mapping_obstacles import filtered_cloud, main
 from save_navigation_dense import export_dense
+from terrain import TerrainModel
+
+
+class Stamp(int):
+    def to_nsec(self):
+        return int(self)
 
 
 def organized_cloud(points, big_endian):
@@ -28,7 +34,7 @@ def organized_cloud(points, big_endian):
     assert len(records) % width == 0
     data = b''.join(b''.join(records[start:start + width]) + padding
                     for start in range(0, len(records), width))
-    msg = SimpleNamespace(header=SimpleNamespace(stamp=123, frame_id='/go2_ground', seq=31),
+    msg = SimpleNamespace(header=SimpleNamespace(stamp=Stamp(123), frame_id='/go2_ground', seq=31),
                           height=len(records) // width, width=width, fields=fields,
                           is_bigendian=big_endian, point_step=record.size,
                           row_step=width * record.size + len(padding), data=data, is_dense=False)
@@ -104,20 +110,35 @@ class MappingDisplay(unittest.TestCase):
             return subscribers[topic]
 
         ros = SimpleNamespace(init_node=lambda name: None, spin=lambda: None,
-                              Publisher=publisher, Subscriber=subscribe)
-        tf = SimpleNamespace(Buffer=lambda: object(), TransformListener=lambda buffer: None,
+                              Publisher=publisher, Subscriber=subscribe,
+                              get_param=lambda *a: None, Duration=lambda x: x,
+                              logwarn_throttle=lambda *a:None, loginfo_throttle=lambda *a:None)
+        transform = SimpleNamespace(transform=SimpleNamespace(translation=SimpleNamespace(x=1.,y=2.,z=.32)))
+        tf = SimpleNamespace(Buffer=lambda: SimpleNamespace(lookup_transform=lambda *a:transform), TransformListener=lambda buffer: None,
                              LookupException=LookupError, ConnectivityException=ConnectionError,
                              ExtrapolationException=TimeoutError)
+        model = TerrainModel([[2,5]],[[0.,0.,0.]])
         with patch.dict(sys.modules, {'rospy': ros, 'sensor_msgs.msg': SimpleNamespace(PointCloud2=object),
-                                     'std_msgs.msg': SimpleNamespace(String=object), 'tf2_ros': tf}):
+                                     'nav_msgs.msg':SimpleNamespace(Path=object),
+                                     'std_msgs.msg': SimpleNamespace(String=lambda **kw:SimpleNamespace(**kw)), 'tf2_ros': tf}), \
+             patch('mapping_obstacles.GroundReference.snapshot',return_value=('odom',np.eye(4),.32,np.array([1.,2.,.32]))) as snapshot, \
+             patch('mapping_obstacles.measured_ground',return_value=model), \
+             patch('mapping_obstacles.fit_snapshot',return_value=model):
             main()
-        cloud, records = organized_cloud([(1., 2., 0.), (1., 2., 6.)], True)
-        for name in ('dense_map', 'scan'):
-            subscribers['/go2_visual/ground_full/' + name](cloud)
-            pub = publishers['/go2_visual/ground/' + name]
-            self.assertEqual(pub.latch, name == 'dense_map')
-            self.assertEqual(pub.messages[0].data, records[1])
-            self.assertEqual(pub.messages[0].header.stamp, cloud.header.stamp)
+            cloud, records = organized_cloud([(1., 2., 0.), (1., 2., 6.)], True)
+            for name in ('dense_map', 'scan'):
+                subscribers['/go2_visual/ground_full/' + name](cloud)
+                pub = publishers['/go2_visual/ground/' + name]
+                self.assertEqual(pub.latch, name == 'dense_map')
+                self.assertEqual(pub.messages[0].data, records[1])
+                self.assertEqual(pub.messages[0].header.stamp, cloud.header.stamp)
+            # Startup ordering intentionally starts this node before model TF.
+            # Missing calibration/path preserves points and reports waiting,
+            # instead of deleting floor by the old global-Z fallback.
+            snapshot.side_effect = ValueError('waiting for first path/mount')
+            subscribers['/go2_visual/ground_full/scan'](cloud)
+            self.assertEqual(publishers['/go2_visual/ground/scan'].messages[-1].data,b''.join(records))
+            self.assertIn('waiting_for_geometry',publishers['/go2_mapping/ground_status'].messages[-1].data)
 
 
 if __name__ == '__main__':

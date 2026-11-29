@@ -34,7 +34,10 @@ def archive(root, name, lower, extent, aligned):
     floors = []
     obstacles = []
     for corner in corners:
-        xy = np.mgrid[0:7, 0:7].reshape(2, -1).T * .05 + corner + .025
+        # A metre-wide observed patch lets the common ground classifier
+        # distinguish an actual support surface from a lone tabletop cell.
+        # The hundreds of metres between patches remain entirely unobserved.
+        xy = np.mgrid[0:21, 0:21].reshape(2, -1).T * .05 + corner + .025
         floors.append(np.column_stack((xy, np.zeros(len(xy)))))
         wall_xy = corner + .025 + np.mgrid[0:3, 0:3].reshape(2, -1).T * .05
         obstacles.append(np.column_stack((wall_xy, np.full(9, .50))))

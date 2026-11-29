@@ -32,15 +32,15 @@ class MeasuredFloor(unittest.TestCase):
         np.testing.assert_array_equal(obstacle_mask(heights),
                                       [False, False, False, False, True, True, True, True, True, True, False, False])
 
-    def test_environment_and_navigation_views_use_distinct_geometry_layers(self):
+    def test_environment_and_navigation_views_share_ground_filtered_geometry(self):
         layout = json.loads((Path(__file__).resolve().parents[1] / 'foxglove.json').read_text())
         views = [panel for name, panel in layout['configById'].items()
                  if name.startswith('3D!')]
         self.assertEqual(len(views), 2)
         environment, = [view for view in views if view['publish']['type'] == 'pose_estimate']
         navigation, = [view for view in views if view['publish']['type'] == 'pose']
-        self.assertTrue(environment['topics']['/map_cloud']['visible'])
-        self.assertFalse(environment['topics']['/navigation/display/map_obstacles']['visible'])
+        self.assertFalse(environment['topics']['/map_cloud']['visible'])
+        self.assertTrue(environment['topics']['/navigation/display/map_obstacles']['visible'])
         self.assertFalse(navigation['topics']['/map_cloud']['visible'])
         self.assertTrue(navigation['topics']['/navigation/display/map_obstacles']['visible'])
         for view in views:

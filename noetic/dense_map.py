@@ -333,13 +333,14 @@ def pose_values(row):
     return (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
 
 
-def preview_corridor_mask(points, events, ground_from_source):
+def preview_corridor_mask(points, events, ground_from_source, document=None):
     """Select the canonical ground-horizontal rectangle without moving output XYZ."""
-    from surveyed_corridor import CorridorIndex, rigid_matrix
+    from surveyed_corridor import CorridorIndex, index_from_document, rigid_matrix
     matrix = rigid_matrix(ground_from_source)
     poses = [matrix @ rigid_matrix(event['body_pose']) for event in events]
     xyz = np.asarray(points)[:, :3] @ matrix[:3, :3].T + matrix[:3, 3]
-    return CorridorIndex(poses).contains(xyz)
+    index = CorridorIndex(poses) if document is None else index_from_document(document, matrix)
+    return index.contains(xyz)
 
 
 class Inputs:
@@ -403,6 +404,7 @@ def run():
     period = float(rospy.get_param("~period", 3.5))
     sample = float(rospy.get_param("~scan_period", .09))
     surveyed = bool(rospy.get_param('~surveyed_corridor', False))
+    defer_corridor_filter = bool(rospy.get_param('~defer_corridor_filter', False))
     corridor_pose_topic = str(rospy.get_param('~corridor_pose_topic', '/lio_sam/mapping/odometry'))
     corridor_motion_topic = str(rospy.get_param('~corridor_motion_topic', '/go2_lio/native_lidar_pose'))
     distance = float(rospy.get_param("~reproject_translation", .02))
@@ -504,14 +506,29 @@ def run():
                 if surveyed:
                     events = store.corridor_events(preview.active.anchors)
                     document = make_document(store.frame, events)
-                    corridor_pub.publish(String(data=json.dumps(document, allow_nan=False)))
+                    matrix = None
                     if events:
                         try:
                             from corridor_recorder import pose_matrix
+                            from corridor_export import snapshot_document
                             ground = corridor_tf.lookup_transform('go2_ground', store.frame, rospy.Time(0))
                             t, q = ground.transform.translation, ground.transform.rotation
                             matrix = pose_matrix([t.x, t.y, t.z, q.x, q.y, q.z, q.w])
-                            p = p[~preview_corridor_mask(p, events, matrix)]
+                            mount = pose_matrix(store.corridor_mount['xyz'] + store.corridor_mount['xyzw'])
+                            document = snapshot_document(store.db, preview.active.anchors,
+                                store.frame, matrix, mount, events=events)
+                        except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
+                                tf2_ros.ExtrapolationException, ValueError) as error:
+                            rospy.logwarn_throttle(5., '连续通行区等待本轮标定，当前保留已确认离散区：%s', error)
+                    corridor_pub.publish(String(data=json.dumps(document, allow_nan=False)))
+                    # The LIO display fits ground before clearing the road.
+                    # Native/direct consumers without that downstream stage
+                    # retain their existing preview corridor behavior.
+                    if events and not defer_corridor_filter:
+                        try:
+                            if matrix is None:
+                                raise ValueError('等待真实地面变换')
+                            p = p[~preview_corridor_mask(p, events, matrix, document)]
                         except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
                                 tf2_ros.ExtrapolationException, ValueError) as error:
                             rospy.logwarn_throttle(5., '通行区预览等待真实地面变换，当前不猜测清空区域：%s', error)

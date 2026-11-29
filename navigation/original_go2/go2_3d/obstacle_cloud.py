@@ -35,6 +35,18 @@ def obstacle_selection(points_map, plane, min_height, max_height, terrain=None, 
             (supported & (h <= -min_height)))
 
 
+def measurement_report(measured, body_position):
+    """Explain current ground support without treating the body Z as ground."""
+    if measured is None:
+        return dict(ground_state='no_supported_current_surface',
+                    measured_ground_cells=0, measured_ground_z_at_body=None)
+    z, supported = measured.height_at(np.asarray(body_position, dtype=float)[None, :2])
+    return dict(ground_state='current_scan_local_surfaces',
+                measured_ground_cells=len(measured.cells),
+                measured_ground_z_at_body=float(z[0]) if supported[0] else None,
+                ground_fit=dict(measured.statistics))
+
+
 class ObstacleCloud(Node):
     def __init__(self):
         super().__init__('go2_ground_obstacles')
@@ -128,6 +140,7 @@ class ObstacleCloud(Node):
         else:
             return
         self.pending.popleft()
+        started = time.monotonic()
         try:
             t,q = tf.transform.translation,tf.transform.rotation
             matrix = pose_matrix([t.x,t.y,t.z],[q.x,q.y,q.z,q.w])
@@ -141,6 +154,11 @@ class ObstacleCloud(Node):
                         if self.standing_height is not None else None)
             keep = obstacle_selection(points_map,self.model,self.min_height,
                                       self.max_height,self.terrain,measured)
+            # Fitting may take longer on a busy robot. Do not publish a stale
+            # classification as if it were a current collision observation.
+            if not -.1 <= (self.get_clock().now()-stamp).nanoseconds/1e9 <= 1.:
+                self.state = 'scan_expired_during_ground_fit'
+                return
             selected = points[keep]
             self.pub.publish(xyz_message(msg.header,selected))
             h,supported,live = relative_heights(points_map,self.model,self.terrain,measured)
@@ -150,6 +168,9 @@ class ObstacleCloud(Node):
             self.counts = dict(input_points=len(points), obstacle_points=int(keep.sum()),
                 display_points_all_heights=int(visual.sum()),
                 measured_ground_points=int(live.sum()), unsupported_points=int((~supported).sum()),
+                ground_return_points=int((live & (np.abs(h)<self.min_height)).sum()),
+                ground_processing_s=time.monotonic()-started,
+                **measurement_report(measured,matrix[:3,3]),
                 below_reference_points=int((supported & (h<=-self.min_height)).sum()),
                 front_obstacle_points=int((front & keep).sum()),
                 front_unknown_points=int((front & ~supported).sum()),

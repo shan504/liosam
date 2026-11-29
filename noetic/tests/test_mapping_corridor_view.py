@@ -88,8 +88,48 @@ class MappingCorridorView(unittest.TestCase):
         with self.assertRaises(ValueError):
             view.for_message(msg, None, None)
 
+    def test_continuous_runtime_document_clears_between_confirmed_strips(self):
+        first = np.eye(4)
+        second = np.eye(4)
+        second[0,3] = 2.
+        events = [dict(stamp_ns=1_000_000_000,anchor_stamp_ns=1_000_000_000,body_pose=first.tolist()),
+                  dict(stamp_ns=3_000_000_000,anchor_stamp_ns=3_000_000_000,body_pose=second.tolist())]
+        calibration = dict(map_from_source_map=np.eye(4).tolist(),body_from_lidar=np.eye(4).tolist(),
+                           source_frame='odom',body_height_above_ground=.327)
+        view = CorridorView()
+        view.update(json.dumps(make_document('odom',events,paths=[events],calibration=calibration)))
+        cloud,records = organized_cloud([(1.5,0.,15.),(1.5,.6,15.)],False)
+        self.assertEqual(filtered_cloud(cloud,view.index(np.eye(4))).data,records[1])
+
 
 class LocalDetailCorridor(unittest.TestCase):
+    def test_live_archive_detail_uses_same_continuous_corridor_as_saved_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Archive(Path(tmp)/'dense')
+            window = None
+            try:
+                stamps = [1_000_000_000,2_000_000_000,3_000_000_000]
+                poses = {stamp:[.215+i,0.,.577,0.,0.,0.,1.] for i,stamp in enumerate(stamps)}
+                archive.path('odom',poses)
+                archive.enable_corridor(MOUNT)
+                world = np.array([[1.5,0.,4.,42.],[1.5,.6,4.,43.]],'<f4')
+                for stamp,pose in poses.items():
+                    raw = world.copy()
+                    raw[:,:3] -= np.asarray(pose[:3])
+                    archive.add(stamp,stamp,raw)
+                body_relative = np.linalg.inv(pose_matrix(MOUNT['xyz']+MOUNT['xyzw']))
+                archive.add_corridor(stamps[0],stamps[0],body_relative)
+                archive.add_corridor(stamps[-1],stamps[-1],body_relative)
+                archive.db.commit()
+                window = Window(archive.file)
+                _,shown,_ = window.read(stamps[-1],set(stamps),'odom',tuple(IDENTITY),0.)
+                np.testing.assert_allclose(shown,world[1:],atol=1e-6)
+                self.assertEqual(archive.db.execute('SELECT count(*) FROM scans').fetchone()[0],3)
+            finally:
+                if window is not None:
+                    window.close()
+                archive.db.close()
+
     def test_raw_archive_view_retroactively_clears_same_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Archive(Path(tmp)/'dense')

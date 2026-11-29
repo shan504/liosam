@@ -205,8 +205,12 @@ class SurveyedCorridorMapIntegration(unittest.TestCase):
             xy = (np.indices((100, 80)).reshape(2, -1).T + .5) * .05 - [1.5, 1.]
             floor = np.column_stack((xy, np.zeros(len(xy))))
             probes = np.array([[1.7, .6, .55], [0., .8, .55]])
+            # Keep the object larger than the unchanged three-grid-cell noise
+            # policy. Correct ground removal must not be required to leave a
+            # surrounding false-obstacle patch just to retain this fixture.
             blocks = np.vstack([probe + [dx, dy, 0.] for probe in probes
-                                for dx in (-.025, 0., .025) for dy in (-.025, 0., .025)])
+                                for dx in np.arange(-.1, .101, .025)
+                                for dy in np.arange(-.1, .101, .025)])
             road = np.vstack((floor, blocks, [[1.7, .6, 15.], [0., .8, 15.]]))
             source = np.column_stack((apply(apply(road, record['lane']), record['saved_from_map']),
                                       np.arange(1, len(road)+1)))

@@ -5,6 +5,7 @@ import csv
 import fcntl
 import hashlib
 import json
+import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -31,7 +32,8 @@ from map_library import map_name, validate_bundle
 from map_start import validate_start_pose
 from mapping_store import _keys
 from navigation_grid import current_settings
-from terrain import build_terrain, load_terrain
+from terrain import build_terrain, load_terrain, GroundWithRoadReference, TerrainModel
+from live_ground import ground_candidates, grounded_components
 
 
 class Progress:
@@ -56,7 +58,7 @@ def cache_key(version, inputs):
     # identities and the original grid policy used to generate the cached map.
     for path in [Path(__file__), HERE / 'prepare_map.py', HERE / 'corridor_reference.py',
                  NOETIC / 'surveyed_corridor.py',
-                 *[GO2 / p for p in ('geometry.py', 'grid_io.py', 'ground.py', 'terrain.py', 'denoise.py',
+                 *[GO2 / p for p in ('geometry.py', 'grid_io.py', 'ground.py', 'terrain.py', 'live_ground.py', 'denoise.py',
                                      'free_space.py', 'navigation_grid.py',
                                      'navigation_grid.yaml', 'navigation_filter.yaml', 'map_start.py',
                                      'mapping_store.py', 'gicp_dense.yaml')]]:
@@ -201,6 +203,65 @@ def voxel_chunks(db):
         yield np.asarray(rows, dtype=np.float64)
 
 
+def voxel_ground(db, anchors, voxel, block_size=65536, progress=None, allow_unobserved=False):
+    """Fit shared local ground directly from the existing localization voxels.
+
+    Read complete coarse-X slabs so XY cells never straddle fitting batches.
+    The index is already ordered by fine voxel X. One extra coarse slab is
+    retained at a boundary for centroid round-off; no full point-cloud copy or
+    second per-return SQLite statistics database is created.
+    """
+    if not np.isfinite(voxel) or voxel <= 0. or type(block_size) is not int or block_size <= 0:
+        raise ValueError('Invalid voxel ground stream configuration')
+    candidates, parameters = ground_candidates(np.empty((0, 3)))
+    resolution = float(parameters['resolution'])
+    pending, observations = {}, 0
+    cursor = db.execute('SELECT x,sx/hits,sy/hits,sz/hits FROM voxels ORDER BY x,y,z')
+
+    def finish(keys):
+        for key in keys:
+            points = np.concatenate(pending.pop(key), axis=0)
+            fitted, actual = ground_candidates(points, parameters)
+            if actual != parameters or candidates.keys() & fitted.keys():
+                raise ValueError('Ground stream split a physical terrain cell')
+            candidates.update(fitted)
+
+    while True:
+        rows = cursor.fetchmany(block_size)
+        if not rows:
+            break
+        values = np.asarray(rows, dtype=np.float64)
+        points = values[:, 1:]
+        coarse_x = np.floor(points[:, 0] / resolution).astype(np.int64)
+        order = np.argsort(coarse_x, kind='stable')
+        ordered = coarse_x[order]
+        begins = np.flatnonzero(np.r_[True, ordered[1:] != ordered[:-1]])
+        for first, last in zip(begins, np.r_[begins[1:], len(order)]):
+            pending.setdefault(int(ordered[first]), []).append(points[order[first:last]])
+        # Future records have fine X >= the last key in this ordered batch.
+        completed_before = math.floor(float(values[-1, 0]) * voxel / resolution) - 1
+        finish(sorted(key for key in pending if key < completed_before))
+        observations += len(points)
+        if progress:
+            progress(observations)
+    finish(sorted(pending))
+    model = grounded_components(candidates, anchors, parameters)
+    if model is None:
+        if not allow_unobserved:
+            raise ValueError('No measured local ground agrees with the saved body trajectory')
+        # Only a separately validated operator corridor permits preparation to
+        # continue. An empty model claims no measured ground anywhere; the
+        # explicit road reference remains a distinct, narrow fallback.
+        model = TerrainModel([], [], parameters, dict(
+            evidence='no_supported_measured_ground', candidate_cells=len(candidates),
+            supported_cells=0, anchor_cells=0, discontinuity_cells=0,
+            failure_reason='no broad measured surface agrees with trajectory anchors'))
+    model.statistics.update(observations=observations,
+                            source='existing_localization_voxels',
+                            secondary_point_statistics_database=False)
+    return model
+
+
 def classification_chunks(raw, transform):
     progress = Progress('按局部地形分类原始回波', len(raw))
     for offset in range(0, len(raw), 131072):
@@ -325,6 +386,7 @@ def trace_archive(version, dest, manifest, files):
     inverse_mount = np.linalg.inv(mount)
     anchors = np.asarray([(pose @ inverse_mount)[:3, 3] for pose in keyframes.values()])
     anchors[:, 2] -= body_height
+    road_metadata = None
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix='voxels-') as tmp:
         with closing(sqlite3.connect(Path(tmp)/'map.sqlite')) as db:
             db.execute('PRAGMA journal_mode=OFF')
@@ -334,33 +396,30 @@ def trace_archive(version, dest, manifest, files):
                        'sz REAL,si REAL,hits INTEGER,ni INTEGER, PRIMARY KEY(x,y,z)) WITHOUT ROWID')
             for _ in aligned_chunks(raw, ground, db, voxel):
                 pass
-            if continuous:
-                print('正在从已记录机身轨迹生成道路高度参考（不拟合点云地形）……',
+            if saved_terrain is None:
+                print('正在复用定位体素，按实测局部地面和优化机身轨迹分类道路两侧……',
                       file=sys.stderr, flush=True)
-                terrain = trajectory_reference(corridor, body_height, grid.resolution,
-                                               surveyed_free, start_pose=start_pose)
-            elif saved_terrain is None:
-                print('正在从局部点云和优化轨迹建立地形高程（不使用统一地面高度）……',
-                      file=sys.stderr, flush=True)
-                terrain = build_terrain(voxel_chunks(db), anchors, work_directory=Path(tmp),
-                                        progress=lambda stage, count: print(
-                                            f'局部地形：{stage} {count:,}', file=sys.stderr, flush=True))
+                total_voxels = db.execute('SELECT count(*) FROM voxels').fetchone()[0]
+                ground_progress = Progress('识别已聚合体素的局部地面', total_voxels)
+                terrain = voxel_ground(db, anchors, voxel, progress=ground_progress.report,
+                                       allow_unobserved=continuous)
             else:
                 terrain = saved_terrain
                 print('复用本次建图清理前记录的局部地形；通行带作为单独人工确认信息。',
                       file=sys.stderr, flush=True)
             statistics = terrain.statistics
+            print(f'实测局部地面完成：支持 {statistics["supported_cells"]:,}/'
+                  f'{statistics["candidate_cells"]:,} 个候选格；'
+                  f'台阶/不连续边界 {statistics["discontinuity_cells"]:,} 格保守保留。',
+                  file=sys.stderr, flush=True)
+            terrain_metadata = terrain.save(dest/'terrain.npz')
             if continuous:
-                print(f'轨迹道路参考完成：{statistics["supported_cells"]:,} 格；'
-                      f'交叉高度冲突 {statistics["discontinuity_cells"]:,} 格保留未知。'
-                      '只使用已记录机身高度和站立高度，不做点云地形拟合。',
+                road_reference = trajectory_reference(corridor, body_height, grid.resolution,
+                                                       surveyed_free, start_pose=start_pose)
+                road_metadata = road_reference.save(dest/'road_reference.npz')
+                terrain = GroundWithRoadReference(terrain, road_reference)
+                print('保留人工确认的连续通行带；道路高度仅补充实测地面尚无支持的已记录通行区。',
                       file=sys.stderr, flush=True)
-            else:
-                print(f'局部地形完成：支持 {statistics["supported_cells"]:,}/'
-                      f'{statistics["candidate_cells"]:,} 个候选格；'
-                      f'台阶/不连续边界 {statistics["discontinuity_cells"]:,} 格保守保留。',
-                      file=sys.stderr, flush=True)
-            terrain_metadata = terrain.save(dest/('road_reference.npz' if continuous else 'terrain.npz'))
             export_grid(classification_chunks(raw, ground), grid, dest, policy,
                         dict(model, _terrain=terrain), surveyed_free=surveyed_free)
             retained = write_voxel_map(db, dest/'map.pcd', voxel)
@@ -376,6 +435,8 @@ def trace_archive(version, dest, manifest, files):
                     body_from_lidar=mount.tolist(), sensor_frame=sensor, source_frame=source,
                     parameters=dict(policy, map_name=name, floor_z=0., map_voxel_size=voxel), free_area_version=2,
                     exact_origin_scans=exact, scans=n_scans, navigation_denoise=report)
+    if road_metadata is not None:
+        metadata['road_reference_model'] = road_metadata
     if survey is not None:
         runtime_survey = dict(survey)
         if 'terrain' in survey:
