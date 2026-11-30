@@ -60,7 +60,8 @@ def installed_identity():
     # every extra protected member before compiling, rather than guessing ABI.
     required = ('closed_loop_', 'in_rotation_', 'angular_disengage_threshold_',
                 'last_angular_vel_', 'getSampledPathGoal', 'computeRotateToHeadingCommand',
-                'position_goal_checker_')
+                'position_goal_checker_', 'current_path_', 'forward_sampling_distance_',
+                'rotate_to_heading_angular_vel_', 'max_angular_accel_', 'control_duration_')
     missing = [name for name in required if name not in contents]
     if missing:
         raise RuntimeError('当前 Humble 转向插件接口过旧，缺少：' + ', '.join(missing))

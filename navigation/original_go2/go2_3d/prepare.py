@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from denoise import settings
 from motion_profile import (configure_navigation, LINEAR_SPEED, TRACKING_YAW_SPEED,
                             PATH_TURN_SPEED, YAW_ACCELERATION, ANGULAR_SAMPLES,
-                            OSCILLATION_RESET_TIME)
+                            OSCILLATION_RESET_TIME, PATH_LOOKAHEAD)
 from navigation_grid import current_settings, prepare as prepare_navigation_grid
 from corridor_boundary import INFO_TOPIC, PREFERENCE_INFO_TOPIC, validate_boundary
 sys.path.insert(0, '/opt/go2_project/patches/dds')
@@ -126,7 +126,8 @@ def main(mode='mapping'):
     behavior.setdefault('wait', {})['plugin'] = 'nav2_behaviors/Wait'
     (output/'nav2_3d.yaml').write_text(yaml.safe_dump(nav,sort_keys=False))
     print(f'导航运动参数：前进候选 0/{LINEAR_SPEED:.2f}m/s（起停保留加减速），跟踪转向上限 '
-          f'{TRACKING_YAW_SPEED:.2f}rad/s，路径对准 {PATH_TURN_SPEED:.2f}rad/s；'
+          f'{TRACKING_YAW_SPEED:.2f}rad/s，路径对准上限 {PATH_TURN_SPEED:.2f}rad/s；'
+          f'当前位姿投影前视 {PATH_LOOKAHEAD:.2f}m，对齐末段主动减速，禁止自动掉头；'
           f'角加速度 {YAW_ACCELERATION:.2f}rad/s²，转向采样 {ANGULAR_SAMPLES} 档，'
           f'方向锁定超时 {OSCILLATION_RESET_TIME:.1f}s；'
           '本体位姿驱动 TF，保留足迹碰撞检查；无有效轨迹时打印拒绝原因。')

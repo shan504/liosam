@@ -93,6 +93,7 @@ class OriginalNavigationIntegration(unittest.TestCase):
             follow = config['controller_server']['ros__parameters']['FollowPath']
             self.assertEqual(follow['plugin'], 'go2_navigation::StampedRotationShimController')
             self.assertEqual(follow['primary_controller'], 'dwb_core::DWBLocalPlanner')
+            self.assertEqual(config['controller_server']['ros__parameters']['failure_tolerance'], 0.)
             self.assertIn('ObstacleFootprint', follow['critics'])
             # Test the generated runtime file, not the unused legacy YAML.
             # Restore the original stop/turn-or-0.40m/s forward candidates.
@@ -119,6 +120,12 @@ class OriginalNavigationIntegration(unittest.TestCase):
             self.assertLessEqual(yaw_step, .08 + 1e-9)
             self.assertGreaterEqual(follow['max_vel_x'] / yaw_step, 3.75 - 1e-9)
             self.assertEqual(follow['max_vel_x'], .40)
+            # During turn entry the smoother still brakes the forward motion.
+            # Lookahead must exceed that distance plus the maximum accepted
+            # pose lag; the shim also reprojects from the current measured pose.
+            braking_distance = follow['max_vel_x'] ** 2 / (2 * abs(follow['decel_lim_x']))
+            self.assertGreater(follow['forward_sampling_distance'],
+                               braking_distance + .6 * follow['max_vel_x'])
             self.assertEqual(follow['max_vel_theta'], 1.20)
             self.assertEqual(follow['rotate_to_heading_angular_vel'], 1.20)
             self.assertEqual(follow['acc_lim_theta'], 1.60)
@@ -148,6 +155,8 @@ class OriginalNavigationIntegration(unittest.TestCase):
             self.assertEqual(recovery.get('number_of_retries'), '3')
             self.assertEqual(recovery.find('PipelineSequence/RateController').get('hz'), '0.5')
             self.assertEqual(recovery.find('Wait').get('wait_duration'), '2')
+            self.assertEqual(recovery.findall('.//Spin'), [])
+            self.assertEqual(recovery.findall('.//BackUp'), [])
 
     def test_turn_envelope_reaches_bridge_without_amplifying_small_commands(self):
         motion = load_file('motion_limits', ORIGINAL/'go2_3d/motion_profile.py')

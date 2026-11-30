@@ -25,20 +25,25 @@ OSCILLATION_RESET_TIME = 2.0
 ARRIVAL_RADIUS = 0.30
 PATH_HEADING_THRESHOLD = 0.35
 PATH_HEADING_RELEASE = 0.20
+PATH_LOOKAHEAD = 0.60
 PROGRESS_ANGLE = 0.20
 
 
 def configure_navigation(nav):
     controller = nav['controller_server']['ros__parameters']
+    # A forbidden turn must stop this FollowPath attempt and return to the
+    # bounded Wait/replan BT, even if the SDK preset tolerates failures forever.
+    controller['failure_tolerance'] = 0.0
     follow = controller['FollowPath']
-    # DWB's short-horizon scoring can stall when the next waypoint is behind
-    # the body. The official shim aligns with the NEW PATH before handing
-    # control back to the same DWB tracker and real footprint collision check.
+    # Align against a sample measured forward from the robot's current path
+    # projection, not from the possibly stale plan start. A 0.60m lookahead
+    # also avoids reacting to every short grid corner during a 0.40m/s patrol.
+    # True heading changes still use the shim's full footprint collision check.
     follow.update(plugin='go2_navigation::StampedRotationShimController',
                   primary_controller='dwb_core::DWBLocalPlanner',
                   angular_dist_threshold=PATH_HEADING_THRESHOLD,
                   angular_disengage_threshold=PATH_HEADING_RELEASE,
-                  forward_sampling_distance=0.25,
+                  forward_sampling_distance=PATH_LOOKAHEAD,
                   rotate_to_heading_angular_vel=PATH_TURN_SPEED,
                   max_angular_accel=YAW_ACCELERATION,
                   simulate_ahead_time=1.0, rotate_to_goal_heading=False,
