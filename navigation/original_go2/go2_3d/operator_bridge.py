@@ -749,28 +749,126 @@ class Operator(Node):
             self.report('Navigation cancellation requested')
             future.add_done_callback(lambda f: self.report('Navigation cancel response received'))
 
-    def on_resume(self,message):
+    def on_resume(self,message,request_enable=False):
         self.clear_auto_resume('manual resume')
         if self.waypoint_edit is not None or self.goal_inputs or self.motion_requests or self.pause_disable_future is not None:
             self.report('Resume rejected: 航点替换、坐标转换或运动控制回执尚未完成')
-            return
+            return False
         if not self.route_paused or not self.waypoints:
             self.report('No paused waypoint route to resume')
-            return
+            return False
         if not self.localized():
             self.report('Resume rejected: live GICP localization required')
-            return
+            return False
         try:
             self.preflight_waypoints()
         except ValueError as error:
             self.report(f'Resume rejected: {error}; 路线保留，使用 routes.sh replace 编号重新选点')
-            return
+            return False
         self.route_paused = False
         self.route_pause_reason = None
-        self.route_started = True
+        # CLI resume must wait for the enable acknowledgment before even the
+        # watchdog may query/dispatch. Otherwise an in-flight false readback
+        # made before enabling could arrive afterwards and undo the start.
+        self.route_started = not request_enable
         self.reset_dispatch_wait()
         self.report('Retrying paused waypoint; remaining order preserved')
-        self.check_motion_state()
+        if request_enable:
+            # CLI resume explicitly authorizes enabling the retained route.
+            # Do not issue a GetParameters query before the enable request: a
+            # delayed pre-enable false reply could otherwise undo the start.
+            self.on_enable(Bool(data=True))
+        else:
+            self.check_motion_state()
+        return True
+
+    def start_current_route(self,resume=False):
+        """Explicit local commands reuse the same enable/dispatch safety path."""
+        if self.goal_inputs or self.waypoint_edit is not None:
+            raise ValueError('目标坐标转换或点位替换尚未完成；请先 routes.sh check')
+        if self.route_paused and not resume:
+            raise ValueError('当前路线已暂停，点位和完成记录已保留；请先 routes.sh check，确认后 routes.sh resume；run 不会自动重试失败点')
+        if self.cancelling or self.pause_disable_future is not None:
+            raise ValueError('正在等待导航取消或运动禁用回执；停止完成后再操作')
+        if self.route_started and not self.route_paused:
+            return dict(start_requested=False,already_running=True,
+                        message='当前路线正在执行，未重启、未重复排队，继续按原顺序导航')
+        if (self.motion_requests or self.inflight_waypoint is not None or self.goal_handle is not None or
+                self.goal_pending or self.cancelling or self.enable_query is not None or
+                self.pause_disable_future is not None or self.active_dispatch is not None):
+            raise ValueError('正在等待导航取消或运动控制回执；请稍后 routes.sh check，停止完成后再操作')
+        if not self.waypoints:
+            raise ValueError('当前没有待执行点位；请 routes.sh load 路线名，再 routes.sh start；或 routes.sh run 路线名')
+        if resume and not self.route_paused:
+            raise ValueError('当前路线没有暂停；未开始的队列请使用 routes.sh start')
+        self.preflight_waypoints()
+        if not self.localized():
+            raise ValueError('启动需要有效的实时 GICP 定位；队列保留，请定位恢复后再操作')
+        if not self.action.server_is_ready() or not self.parameters.service_is_ready():
+            raise ValueError('启动需要 Nav2 action 和运动桥参数服务就绪；队列保留')
+        if resume:
+            if not self.on_resume(Empty(),request_enable=True):
+                raise ValueError('暂停路线尚不能恢复；请 routes.sh check 并查看 /operator/status')
+        else:
+            self.on_enable(Bool(data=True))
+        return dict(start_requested=True,already_running=False,
+                    message='已请求启用并继续当前队列；仍需运动桥回执、定位及代价地图检查，这不是开始或到达确认')
+
+    def import_saved_route(self,document,start=False):
+        if self.goal_inputs or self.waypoint_edit is not None:
+            raise ValueError('目标坐标转换或点位替换尚未完成；请稍后 routes.sh check')
+        route = validate_route(document,expected_map=self.route_map)
+        same = not self.planned_route_overflow and route['waypoints'] == self.planned_route
+        retained = (self.waypoints or self.inflight_waypoint is not None or self.goal_handle is not None or
+                    self.goal_pending or self.cancelling or self.route_paused or self.route_started or
+                    self.enable_query is not None or self.pause_disable_future is not None or
+                    self.motion_requests or self.auto_resume is not None or self.active_dispatch is not None)
+        completed = self.completed_waypoints == len(route['waypoints'])
+        if same and (retained or (completed and not start)):
+            result = (self.start_current_route() if start else
+                      dict(start_requested=False,already_running=bool(self.route_started and not self.route_paused),
+                           message='保存路线与当前路线一致；已复用现有队列，保留当前点、已完成点及暂停状态，未启用运动'))
+            return dict(result,points=len(route['waypoints']),reused=True,
+                        completed=self.completed_waypoints,queued=len(self.waypoints))
+        if retained:
+            raise ValueError('当前已有不同路线或正在等待控制回执；未替换点位。请先 routes.sh check；确需更换时 routes.sh stop，确认停止完成后再 load/run 新路线名')
+        # Validate the complete import before touching the queue or history.
+        poses = []
+        for point in route['waypoints']:
+            pose = PoseStamped()
+            pose.header.frame_id = 'map'
+            pose.header.stamp = self.get_clock().now().to_msg()
+            p,q = pose.pose.position,pose.pose.orientation
+            p.x,p.y,p.z = map(float,point['position'])
+            q.x,q.y,q.z,q.w = map(float,point['orientation'])
+            self.validate_map_goal(pose,require_free=False)
+            poses.append(pose)
+        if start:
+            self.preflight_waypoints(enumerate(poses,1))
+            if not self.localized():
+                raise ValueError('启动需要有效的实时 GICP 定位；可先 load 路线，定位恢复后 start')
+            if not self.action.server_is_ready() or not self.parameters.service_is_ready():
+                raise ValueError('启动需要 Nav2 action 和运动桥参数服务就绪')
+        self.clear_auto_resume('saved route loaded')
+        self.goal_generation += 1
+        self.motion_generation += 1
+        self.waypoints = deque(enumerate(poses,1))
+        self.planned_route = copy.deepcopy(route['waypoints'])
+        self.planned_route_overflow = False
+        self.waypoint_number = len(poses)
+        self.completed_waypoints = 0
+        self.last_goal_status = None
+        self.cancel_requested = False
+        self.last_auto_resume_revocation = ''
+        self.route_paused = self.route_started = False
+        self.route_pause_reason = None
+        self.reset_dispatch_wait()
+        self.report(f'Saved route loaded: {len(poses)} points; explicit enable required')
+        if start:
+            self.on_enable(Bool(data=True))
+        return dict(points=len(poses),reused=False,start_requested=start,already_running=False,
+                    message=('路线已加载并请求启用；仍需运动桥回执、定位及代价地图检查'
+                             if start else '路线已加载，未启用运动；确认后使用 routes.sh start'))
 
     def on_waypoint(self,message):
         pose = PoseStamped()
@@ -825,6 +923,8 @@ class Operator(Node):
         current = self.inflight_waypoint[0] if self.inflight_waypoint else None
         return dict(current=current,completed=self.completed_waypoints,queued=len(self.waypoints),
                     paused=self.route_paused,started=self.route_started,editing=self.waypoint_edit,
+                    pause_reason=getattr(self,'route_pause_reason',None),
+                    last_goal_status=getattr(self,'last_goal_status',None),
                     entries=[self.map_waypoint_info(number,pose,number==current) for number,pose in entries])
 
     def preflight_waypoints(self,entries=None):
@@ -915,15 +1015,15 @@ class Operator(Node):
                 self.route_results.publish(String(data=previous[1]))
                 return
             command = request.get('command')
-            if command not in ('snapshot','load','run','check','replace'):
-                raise ValueError('Route command must be snapshot, load, run, check or replace')
+            if command not in ('snapshot','load','run','check','replace','start','stop','resume'):
+                raise ValueError('Route command must be snapshot, load, run, check, replace, start, stop or resume')
             allowed = {'request_id','command'} | ({'route'} if command in ('load','run') else
                                                   {'number'} if command == 'replace' else set())
             if set(request) != allowed:
                 raise ValueError('Unexpected or missing route command fields')
             if self.mode != 'navigation':
                 raise ValueError('Route commands require navigation mode')
-            if self.route_map is None and command not in ('check','replace'):
+            if self.route_map is None and command in ('snapshot','load','run'):
                 raise ValueError('Running map identity unavailable; restart navigation with a prepared map: '+self.route_map_error)
             if command == 'check':
                 result = dict(request_id=request_id,success=True,queue=self.waypoint_queue_info(),
@@ -932,6 +1032,13 @@ class Operator(Node):
                 self.arm_waypoint_replace(request['number'])
                 result = dict(request_id=request_id,success=True,editing=self.waypoint_edit,
                               message=f'请在 Foxglove 重新设置航点 #{self.waypoint_edit}；只替换该点，不自动开始')
+            elif command == 'stop':
+                self.on_enable(Bool(data=False))
+                result = dict(request_id=request_id,success=True,stop_requested=True,
+                              message='已请求禁用运动并取消当前队列；这是停止请求回执，请用 routes.sh check 核对，控制回执未完成前不能更换路线')
+            elif command in ('start','resume'):
+                result = dict(self.start_current_route(resume=command=='resume'),
+                              request_id=request_id,success=True)
             elif command == 'snapshot':
                 if self.goal_inputs or self.waypoint_edit is not None:
                     raise ValueError('目标坐标转换尚未完成，请稍后保存路线')
@@ -942,54 +1049,8 @@ class Operator(Node):
                 result = dict(request_id=request_id,success=True,
                     message=f'Full route snapshot: {len(route["waypoints"])} points; motion unchanged',route=route)
             else:
-                if (self.goal_inputs or self.waypoint_edit is not None or self.motion_requests or
-                        self.waypoints or self.inflight_waypoint is not None or
-                        self.goal_handle is not None or self.goal_pending or self.cancelling or
-                        self.route_paused or self.route_started or
-                        self.enable_query is not None or self.pause_disable_future is not None or
-                        self.auto_resume is not None):
-                    raise ValueError('Existing route is busy or not empty; finish or explicitly cancel it before loading')
-                route = validate_route(request['route'],expected_map=self.route_map)
-                # Validate every point before changing any queue/history.
-                poses = []
-                for point in route['waypoints']:
-                    pose = PoseStamped()
-                    pose.header.frame_id = 'map'
-                    pose.header.stamp = self.get_clock().now().to_msg()
-                    p,q = pose.pose.position,pose.pose.orientation
-                    p.x,p.y,p.z = map(float,point['position'])
-                    q.x,q.y,q.z,q.w = map(float,point['orientation'])
-                    self.validate_map_goal(pose,require_free=False)
-                    poses.append(pose)
-                if command == 'run':
-                    self.preflight_waypoints(enumerate(poses,1))
-                    if not self.localized():
-                        raise ValueError('Run requires live GICP localization; load the route without running if localization is pending')
-                    if not self.action.server_is_ready() or not self.parameters.service_is_ready():
-                        raise ValueError('Run requires the Nav2 action and motion bridge parameter service')
-                self.clear_auto_resume('saved route loaded')
-                self.goal_generation += 1
-                self.motion_generation += 1
-                self.waypoints = deque(enumerate(poses,1))
-                self.planned_route = copy.deepcopy(route['waypoints'])
-                self.planned_route_overflow = False
-                self.waypoint_number = len(poses)
-                self.completed_waypoints = 0
-                self.last_goal_status = None
-                self.cancel_requested = False
-                self.last_auto_resume_revocation = ''
-                self.route_paused = self.route_started = False
-                self.route_pause_reason = None
-                self.reset_dispatch_wait()
-                self.report(f'Saved route loaded: {len(poses)} points; explicit enable required')
-                if command == 'run':
-                    # Use the original enable/readback/TF/costmap/action path.
-                    # Its service response is asynchronous; do not claim success.
-                    self.on_enable(Bool(data=True))
-                result = dict(request_id=request_id,success=True,points=len(poses),
-                    start_requested=command=='run',message=(
-                        'Route loaded; start requested, subject to motion enable, localization and costmap checks'
-                        if command=='run' else 'Route loaded; motion was not enabled'))
+                result = dict(self.import_saved_route(request['route'],start=command=='run'),
+                              request_id=request_id,success=True)
         except (ValueError,TypeError,KeyError,OSError,RecursionError,OverflowError,TransformException) as error:
             result = dict(request_id=request_id,success=False,message=str(error))
         encoded = json.dumps(result,sort_keys=True,allow_nan=False)

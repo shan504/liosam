@@ -19,7 +19,7 @@ def validate_request(request):
     if not isinstance(identity, str) or str(UUID(identity)) != identity:
         raise ValueError('Invalid route request ID')
     command = request.get('command')
-    if command not in ('snapshot', 'load', 'run', 'check', 'replace'):
+    if command not in ('snapshot', 'load', 'run', 'check', 'replace', 'start', 'stop', 'resume'):
         raise ValueError('Invalid route command')
     extra = {'route'} if command in ('load', 'run') else {'number'} if command == 'replace' else set()
     if set(request) != {'request_id', 'command'} | extra:

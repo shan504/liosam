@@ -48,7 +48,7 @@ def request_route(command, route=None, number=None):
             prefix + ['exec', '-i', CONTAINER, 'bash', '-c', CLIENT_COMMAND],
             input=payload, text=True, capture_output=True, timeout=20, check=False)
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError('未收到路线命令回执；结果未确认。请先查看 Foxglove 队列和 /operator/status，'
+        raise RuntimeError('未收到路线命令回执；结果未确认。请先运行 routes.sh check 并查看 /operator/status，'
                            '不要把超时当作没有执行后直接重复 run。') from error
     results = []
     for line in response.stdout.splitlines():
@@ -62,8 +62,8 @@ def request_route(command, route=None, number=None):
             results.append(result)
     if not results:
         details = response.stderr.strip() or response.stdout.strip()
-        raise RuntimeError('未收到路线命令回执。请先运行 navigation/start.sh 并保持导航窗口；'
-                           '检查 Foxglove /operator/status 后再操作。' + ('\n' + details if details else ''))
+        raise RuntimeError('未收到路线命令回执。请先确认导航进程正在运行；'
+                           '使用 routes.sh check 核对队列后再操作。' + ('\n' + details if details else ''))
     result = results[-1]
     if result.get('success') is not True:
         raise ValueError(result.get('message', '路线命令被拒绝'))
@@ -148,6 +148,19 @@ def queue_report(result):
              f'已开始：{queue["started"]}；已暂停：{queue["paused"]}']
     if queue['editing'] is not None:
         lines.append(f'等待替换 #{queue["editing"]}：下一次 Foxglove 目标点击将替换此点，不追加。')
+    pause_reason = queue.get('pause_reason')
+    if pause_reason is not None and not isinstance(pause_reason, str):
+        raise RuntimeError('队列回执暂停原因无效，未完成检查。')
+    if pause_reason:
+        reasons = dict(localization='实时定位中断', manual_initialization='手动重新定位',
+                       navigation='导航目标失败或被取消', validation='目标或代价地图检查失败')
+        lines.append('暂停原因：' + reasons.get(pause_reason, str(pause_reason)))
+    goal_status = queue.get('last_goal_status')
+    if goal_status is not None:
+        if type(goal_status) is not int:
+            raise RuntimeError('队列回执最近目标状态无效，未完成检查。')
+        states = {4:'已到达', 5:'已取消', 6:'执行失败'}
+        lines.append(f'最近目标状态：{states.get(goal_status, "其他状态")}（{goal_status}）')
     blocked = []
     for entry in queue['entries']:
         if (not isinstance(entry, dict) or type(entry.get('number')) is not int or
@@ -180,7 +193,7 @@ def queue_report(result):
 
 
 def parser():
-    result = argparse.ArgumentParser(description='离线保存/加载 Foxglove 多点队列；路线与原地图版本绑定。')
+    result = argparse.ArgumentParser(description='本机保存、加载和执行多点队列；路线与原地图版本绑定。')
     result.add_argument('--directory', type=Path,
                         default=Path.home() / '.local/share/go2-navigation/routes',
                         help='路线保存目录，默认 ~/.local/share/go2-navigation/routes')
@@ -188,13 +201,16 @@ def parser():
     save = commands.add_parser('save', help='保存本轮完整点位顺序（含已完成点位），不改变运动')
     save.add_argument('name', type=route_name)
     save.add_argument('--overwrite', action='store_true', help='明确覆盖同名路线文件')
-    for name, help_text in [('load', '加载到空队列；不启用运动，随后点“启用运动”'),
-                            ('run', '加载到空队列并明确请求启用运动；保留定位和碰撞检查'),
+    for name, help_text in [('load', '加载路线；相同路线复用现有进度，不启用运动'),
+                            ('run', '明确请求执行路线；相同路线不重复排队，执行中不重启'),
                             ('show', '查看本机路线文件，无需导航进程')]:
         item = commands.add_parser(name, help=help_text)
         item.add_argument('name', type=route_name)
     commands.add_parser('list', help='查看已保存路线，无需导航进程')
     commands.add_parser('check', help='检查当前队列每个点的编号、坐标和静态地图状态，不改变运动')
+    commands.add_parser('start', help='明确启用当前未暂停队列；保留定位、代价地图和碰撞检查')
+    commands.add_parser('resume', help='明确重试暂停路线并请求启用运动；保留剩余点位和安全检查')
+    commands.add_parser('stop', help='明确请求禁用运动并取消当前队列；已保存路线文件保留')
     replace = commands.add_parser('replace', help='让下一次 Foxglove 目标点击原位替换指定待执行点；不启用运动')
     replace.add_argument('number', type=waypoint_number, help='check 中显示的待执行航点编号')
     revalidate = commands.add_parser('revalidate', help='只读核对旧/新地图后另存路线；不加载队列或启用运动')
@@ -219,6 +235,9 @@ def main(argv=None):
                   '尚未加载队列或启用运动，后续使用 load 新路线名。')
         elif args.command == 'check':
             print(queue_report(request_route('check')))
+        elif args.command in ('start', 'resume', 'stop'):
+            result = request_route(args.command)
+            print(result.get('message', '命令已回执；请 routes.sh check 核对当前队列。'))
         elif args.command == 'replace':
             result = request_route('replace', number=args.number)
             if type(result.get('editing')) is not int or result['editing'] != args.number:
@@ -245,9 +264,14 @@ def main(argv=None):
             route = store.load(args.name)
             result = request_route(args.command, route)
             if args.command == 'load':
-                print(f'已加载 {len(route["waypoints"])} 个点到队列。确认定位有效后，点击 Foxglove“启用运动”。')
+                if result.get('reused'):
+                    print('保存路线与当前路线一致；现有执行进度已保留，没有重复添加点位。')
+                else:
+                    print(f'已加载 {len(route["waypoints"])} 个点到队列；确认后使用 routes.sh start。')
+            elif result.get('already_running'):
+                print('这条路线正在执行，继续原任务；没有重启或从第一个点重走。')
             else:
-                print(f'已加载 {len(route["waypoints"])} 个点并请求启用运动；'
+                print(f'已请求执行 {len(route["waypoints"])} 个点的路线；'
                       '是否开始及执行结果请看 /operator/status，这不是到达确认。')
             print(result.get('message', ''))
         return 0

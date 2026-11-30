@@ -6,6 +6,12 @@ if [[ $# != 1 ]]; then
     exit 2
 fi
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+owner_uid=${GO2_NAV_OWNER_UID:-$(id -u)}
+owner_gid=${GO2_NAV_OWNER_GID:-$(id -g)}
+[[ $owner_uid =~ ^[0-9]+$ && $owner_gid =~ ^[0-9]+$ ]] || { echo '导航文件归属 UID/GID 无效。' >&2; exit 2; }
+if [[ -z ${GO2_NAV_SERVICE_SESSION:-} ]]; then
+    echo '当前为前台调试模式：关闭 SSH/终端会停止导航。断网继续执行请使用 navigation/service.sh start 地图名。' >&2
+fi
 version=$(/usr/bin/python3 "$repo/navigation/select_map.py" "$1")
 dds_file=${GO2_DDS_FILE:-$HOME/cyclonedds_ws/cyclonedds.xml}
 [[ -r $dds_file ]] || { echo "缺少 Go2 DDS 配置 $dds_file" >&2; exit 1; }
@@ -16,9 +22,17 @@ flock -n "$HOME/.ros/go2_one_command_start.lock" true || {
     echo '请先保存地图，在原建图窗口按 Ctrl+C；等该窗口退出，再启动导航。' >&2; exit 1;
 }
 docker_cmd=(docker)
-if ! docker info >/dev/null 2>&1; then sudo -v; docker_cmd=(sudo -n docker); fi
+if ! docker info >/dev/null 2>&1; then
+    if [[ $(id -u) == 0 ]]; then echo 'Docker 服务不可用，无法启动导航。' >&2; exit 1; fi
+    sudo -v
+    docker_cmd=(sudo -n docker)
+fi
 image=go2-3d:edu
 container=go2-lio-nav
+service_labels=()
+if [[ -n ${GO2_NAV_SERVICE_SESSION:-} ]]; then
+    service_labels=(--label "go2.navigation.service_session=$GO2_NAV_SERVICE_SESSION")
+fi
 "${docker_cmd[@]}" image inspect "$image" >/dev/null || { echo "未找到原 Go2 的 $image 镜像。" >&2; exit 1; }
 for active in $("${docker_cmd[@]}" ps --format '{{.Names}}'); do
     case "$active" in
@@ -33,9 +47,15 @@ original="$repo/navigation/original_go2"
 runtime=$(mktemp -d "${TMPDIR:-/tmp}/go2-nav-config.XXXXXXXX")
 trap 'rm -rf -- "$runtime"' EXIT
 mkdir -p "$runtime/navigation_map"
+if [[ $(id -u) == 0 ]]; then
+    # Only this newly-created private runtime is reassigned. Never chown the
+    # user's existing maps, cache or home when a root service starts the stack.
+    chown "$owner_uid:$owner_gid" "$runtime" "$runtime/navigation_map"
+fi
 echo "原 Go2 导航 · 地图版本 $version"
 echo '检查旧版 Nav2 插件、生成 SDK 配置，并从本次地图存档准备原 Go2 使用的地图。'
-prepared=$("${docker_cmd[@]}" run --rm --init --network none --user "$(id -u):$(id -g)" \
+prepared=$("${docker_cmd[@]}" run --rm --init --network none --user "$owner_uid:$owner_gid" \
+    "${service_labels[@]}" \
     -e HOME=/tmp -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=2 -e PYTHONDONTWRITEBYTECODE=1 \
     -v "$repo:/repo:ro" -v "$original:/opt/go2_project:ro" -v "$runtime:/runtime:rw" \
     -v "$version:/map_source:ro" -v "$cache:/cache:rw" \
@@ -89,7 +109,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 # Keep the host driver's sudo ticket usable for any required LiDAR interface setup.
-sudo -v
+if [[ $(id -u) != 0 ]]; then sudo -v; fi
 /bin/bash "$repo/navigation/lidar_host.sh" "$share" 8>&- &
 lidar_pid=$!
 for ((step=0; step<240; step++)); do
@@ -115,9 +135,10 @@ print(create_session(root, {"map_source": sys.argv[3], "capture_pid": os.getppid
 PY_SESSION
 )
 diagnostics_mounts=(-v "$session:/diagnostics:rw" -e GO2_DIAGNOSTICS_SESSION=/diagnostics
-                   -e GO2_DIAGNOSTICS_UID="$(id -u)" -e GO2_DIAGNOSTICS_GID="$(id -g)")
+                   -e GO2_DIAGNOSTICS_UID="$owner_uid" -e GO2_DIAGNOSTICS_GID="$owner_gid")
 echo "导航事件目录 $session"
 "${docker_cmd[@]}" run --rm --init --network host --name "$container" \
+    "${service_labels[@]}" \
     -e ROS_DOMAIN_ID=0 -e ROS_LOCALHOST_ONLY=0 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
     -e CYCLONEDDS_URI=file:///etc/cyclonedds.xml -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=2 \
     -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONUNBUFFERED=1 \

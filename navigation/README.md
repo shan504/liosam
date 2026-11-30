@@ -1,12 +1,15 @@
 # Go2 原版 Nav2 巡检
 
-在机器狗上运行以下命令。参数是已保存的地图名，也可以传入具体的版本目录。建图和保存可继续使用原有的 Noetic 命令。
+在机器狗上运行以下命令。参数是已保存的地图名，也可以传入具体的版本目录。日常巡检使用后台服务，SSH 断开或关闭 Foxglove 后任务继续在机器狗本机执行。建图和保存可继续使用原有的 Noetic 命令。
 
 ```bash
-bash ~/go2-detail/navigation/start.sh inroom1
+bash ~/go2-detail/navigation/service.sh start inroom1
+bash ~/go2-detail/navigation/service.sh logs --follow
 ```
 
-脚本读取 `~/go2_maps/` 下对应地图最新完成的版本，复用本机的 `go2-3d:edu` 镜像、MID‑360S 驱动和本体 DDS 配置。先结束其他正在使用雷达或控制接口的实验窗口。首次启动会在 `~/.cache/go2_lio_navigation/` 中准备导航用地图，之后复用缓存。
+脚本读取 `~/go2_maps/` 下对应地图最新完成的版本，复用本机的 `go2-3d:edu` 镜像、MID‑360S 驱动和本体 DDS 配置。先结束其他正在使用雷达或控制接口的实验窗口。首次启动会在 `~/.cache/go2_lio_navigation/` 中准备导航用地图，之后复用缓存。`logs` 显示最近日志，`logs --follow` 持续查看，按 Ctrl+C 只退出查看，不停止后台导航。`service.sh status` 查看服务状态，`service.sh stop` 停止整个导航栈。服务启动成功不代表定位已完成，也不会自动启用运动。
+
+`bash ~/go2-detail/navigation/start.sh 地图名` 保留为前台调试入口；该模式随终端退出而停止，不用于断开 SSH 的巡检。后台模式使用系统级临时服务，无需保持终端，不设置开机自启或故障后自动重跑。机器狗关机、进程退出后重新启动，仍需明确执行路线。
 
 同一地图版本和相同地图处理规则只需转换一次。后续启动显示
 “复用已完成的导航地图缓存”，跳过原始点云聚合、定位 PCD 重写和栅格生成；
@@ -84,7 +87,7 @@ bash ~/go2-detail/navigation/start.sh inroom1
 
 ```bash
 python3 ~/go2-detail/noetic/restore_map_geometry.py farm2
-bash ~/go2-detail/navigation/start.sh farm2
+bash ~/go2-detail/navigation/service.sh start farm2
 ```
 
 该命令核对原始扫描和旧版本的时间戳、坐标及标定，使用旧版本保存的优化
@@ -94,7 +97,7 @@ bash ~/go2-detail/navigation/start.sh farm2
 1. 从该地图建图起点、原朝向启动，或在 Foxglove 左侧窗口用“估计位姿”指定实际位置和朝向。建图和导航共用仓库根目录的 [Go2.json](../Go2.json)。首次连接终端打印的 Wi-Fi WebSocket 地址后导入一次，切换模式时继续使用同一布局。两个视图默认三维透视，按住右键拖动旋转，左键拖动平移，滚轮缩放。
 2. 等待 GICP 报告定位有效、Nav2 就绪。在右侧导航视图依次设置目标，核对航点编号。初次实验可以从附近一个实际畅通的目标开始。
 3. 点击“启用运动”。“停止运动＋取消导航”和“取消路线”按旧 Go2 的语义取消整条路线。“重试暂停路线”用于恢复保留了待执行航点的暂停任务。
-4. 在机器狗终端按 Ctrl+C 结束实验。状态话题包括 `/localization/valid`、`/navigation/startup_status`、`/operator/status` 和 `/control/status`。原版故障记录器产生的事件在 `~/.local/state/go2-navigation/diagnostics/` 下。
+4. 使用 `bash ~/go2-detail/navigation/routes.sh stop` 停止运动并取消当前路线；使用 `bash ~/go2-detail/navigation/service.sh stop` 结束整个后台导航会话。前台调试模式仍用 Ctrl+C 结束。状态话题包括 `/localization/valid`、`/navigation/startup_status`、`/operator/status` 和 `/control/status`。原版故障记录器产生的事件在 `~/.local/state/go2-navigation/diagnostics/` 下。
 
 出现 `ObstacleFootprint/Trajectory Hits Obstacle` 时，在导航仍运行的另一个终端执行
 `bash ~/go2-detail/navigation/check_collision.sh`。这会只读采集 10 秒，比较当前实际
@@ -165,19 +168,27 @@ bash ~/go2-detail/navigation/routes.sh save farm_route1
 bash ~/go2-detail/navigation/routes.sh list
 ```
 
-下次先启动同一版本地图的导航，再加载路线。加载只排队，等待定位有效后
-点击“启用运动”执行：
+下次先启动同一版本地图的后台导航，等待定位有效后直接执行本地路线，无需打开 Foxglove：
 
 ```bash
-bash ~/go2-detail/navigation/start.sh farm
-# 另一个终端：
-bash ~/go2-detail/navigation/routes.sh load farm_route1
+bash ~/go2-detail/navigation/service.sh start farm
+# 用 service.sh logs 确认定位和 Nav2 已就绪，再执行：
+bash ~/go2-detail/navigation/routes.sh run farm_route1
+bash ~/go2-detail/navigation/routes.sh check
 ```
 
 文件保存在机器狗 `~/.local/share/go2-navigation/routes/`，重启容器或机器狗
 不会丢失。路线校验所用地图内容和坐标指纹，不能将一张地图的坐标直接用于
 另一张地图或重新建图后的版本；通用保存/加载功能适用于所有地图。
-已有路线不为空时需先完成或明确取消，加载不会静默覆盖活动队列。
+`load` 仅加载，随后可以用 `routes.sh start` 启动当前队列。重复加载同一条路线
+复用当前队列，保留已完成点和执行进度；执行中重复 `run` 不从第一个点重跑。
+加载不同路线时仍需先完成或明确 `routes.sh stop` 取消；失败暂停后用
+`routes.sh resume` 明确重试。全部完成后再次 `run` 才开始新一轮。
+
+保存文件、导航计算和按序派发下一点都在机器狗本机；收到执行回执并确认任务开始后，
+电脑断线或关闭显示页面不会撤销任务。这里的离线指外部电脑、SSH、显示连接或互联网不可用；
+本体 DDS 与雷达的本地通信仍须正常。定位失效、真实障碍或导航失败仍按原规则停车，
+不能通过断开传感器或本体网卡来测试“离线继续走”。
 
 若本次公共地形修复重建了栅格，旧路线指纹可能不再匹配。先启动原地图，
 再显式验证并另存：`bash ~/go2-detail/navigation/routes.sh revalidate farm_route1 --as farm_route1_checked`。

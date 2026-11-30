@@ -306,6 +306,178 @@ class WaypointPreflight(unittest.TestCase):
         self.assertIn('#11',self.reports[-1])
         self.assertFalse(self.sent)
 
+    def saved_route(self):
+        return self.command('snapshot')['route']
+
+    def test_saved_current_route_load_and_run_are_idempotent_on_two_maps(self):
+        for offset,label,fingerprint in ((0.,'yard','a'),(20.,'orchard','b')):
+            with self.subTest(map=label):
+                self.setUp()
+                self.op.route_map.update(label=label,fingerprint=fingerprint*64)
+                self.add_route(8,offset)
+                document=self.saved_route()
+                queue=self.op.waypoints
+                generation=self.op.goal_generation
+                loaded=self.command('load',route=document)
+                self.assertTrue(loaded['success'] and loaded['reused'])
+                self.assertIs(self.op.waypoints,queue)
+                self.assertEqual(self.op.goal_generation,generation)
+                self.assertFalse(self.parameter_calls)
+                self.assertTrue(self.command('run',route=document)['start_requested'])
+                self.action_results[0].finish(NS(status=4))
+                self.op.watchdog()
+                self.assertEqual(self.op.inflight_waypoint[0],2)
+                state=(self.op.goal_generation,self.op.motion_generation,self.op.completed_waypoints,
+                       list(self.op.waypoints),self.op.inflight_waypoint)
+                calls=list(self.parameter_calls)
+                for command in ('load','run','run'):
+                    response=self.command(command,route=document)
+                    self.assertTrue(response['success'] and response['reused'])
+                    self.assertFalse(response['start_requested'])
+                    self.assertTrue(response['already_running'])
+                self.assertEqual((self.op.goal_generation,self.op.motion_generation,self.op.completed_waypoints,
+                                  list(self.op.waypoints),self.op.inflight_waypoint),state)
+                self.assertEqual(self.parameter_calls,calls)
+                self.assertEqual(len(self.sent),2)
+
+    def test_backend_finishes_order_after_route_client_has_gone_and_explicit_run_restarts(self):
+        self.add_route(8)
+        document=self.saved_route()
+        self.command('run',route=document)
+        # No CLI/UI subscription or additional command is needed once started.
+        self.op.route_results=NS(publish=lambda msg:None)
+        for number in range(1,9):
+            self.assertEqual(self.op.inflight_waypoint[0],number)
+            self.action_results[-1].finish(NS(status=4))
+            self.op.watchdog()
+        self.assertEqual([pose.pose.position.x for pose in self.sent],list(range(1,9)))
+        self.assertEqual(self.op.completed_waypoints,8)
+        self.assertFalse(self.op.route_started or self.op.waypoints)
+        self.op.route_results=NS(publish=lambda msg:self.results.append(json.loads(msg.data)))
+        generation=self.op.goal_generation
+        loaded=self.command('load',route=document)
+        self.assertTrue(loaded['reused'])
+        self.assertEqual(self.op.completed_waypoints,8)
+        self.assertFalse(self.op.waypoints)
+        self.assertEqual(self.op.goal_generation,generation)
+        restarted=self.command('run',route=document)
+        self.assertFalse(restarted['reused'])
+        self.assertEqual(self.op.completed_waypoints,0)
+        self.assertEqual(self.op.inflight_waypoint[0],1)
+        self.assertEqual(len(self.sent),9)
+
+    def test_paused_same_route_is_preserved_and_only_explicit_resume_retries_with_enable(self):
+        self.add_route(3)
+        document=self.saved_route()
+        self.command('run',route=document)
+        self.action_results[-1].finish(NS(status=4))
+        self.op.watchdog()
+        self.action_results[-1].finish(NS(status=6))
+        state=(self.op.goal_generation,self.op.completed_waypoints,list(self.op.waypoints))
+        calls=list(self.parameter_calls)
+        self.assertTrue(self.command('load',route=document)['success'])
+        self.assertFalse(self.command('run',route=document)['success'])
+        self.assertFalse(self.command('start')['success'])
+        self.assertEqual((self.op.goal_generation,self.op.completed_waypoints,list(self.op.waypoints)),state)
+        self.assertTrue(self.op.route_paused)
+        self.assertEqual(self.parameter_calls,calls)
+        self.enabled=False
+        response=self.command('resume')
+        self.assertTrue(response['success'] and response['start_requested'])
+        self.assertTrue(self.enabled)
+        self.assertFalse(self.op.route_paused)
+        self.assertEqual(self.op.inflight_waypoint[0],2)
+        self.assertEqual(self.op.completed_waypoints,1)
+        self.assertEqual([pose.pose.position.x for pose in self.sent],[1.,2.,2.])
+
+    def test_resume_rejection_does_not_enable_or_remove_paused_points(self):
+        for fault in ('blocked','localization','cancel_pending','disable_pending'):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.add_route(3)
+                self.op.route_paused=True
+                self.op.route_pause_reason='navigation'
+                if fault=='blocked': self.block(2)
+                if fault=='localization': self.op.valid=False
+                if fault=='cancel_pending': self.op.cancelling=True
+                if fault=='disable_pending': self.op.pause_disable_future=Future()
+                before=list(self.op.waypoints)
+                self.assertFalse(self.command('resume')['success'])
+                self.assertTrue(self.op.route_paused)
+                self.assertEqual(list(self.op.waypoints),before)
+                self.assertFalse(self.parameter_calls or self.sent or self.enabled)
+
+    def test_resume_waits_for_enable_ack_before_watchdog_can_read_old_disabled_state(self):
+        self.add_route(3)
+        self.op.route_paused=True
+        self.op.route_pause_reason='navigation'
+        self.delay_enable=True
+        readbacks=[]
+        def read_state(request):
+            future=Future()
+            # GetParameters snapshots the state when requested. Holding this
+            # future models a late reply that could otherwise undo enabling.
+            readbacks.append((future,self.enabled))
+            return future
+        self.op.motion_state.call_async=read_state
+        self.assertTrue(self.command('resume')['start_requested'])
+        self.assertFalse(self.op.route_started)
+        for _ in range(3):
+            self.op.watchdog()
+        self.assertEqual(readbacks,[])
+        self.assertFalse(self.sent)
+        self.enabled=True
+        self.enable_futures[-1].finish(NS(results=[NS(successful=True,reason='')]))
+        self.assertTrue(self.op.route_started)
+        self.assertEqual(len(readbacks),1)
+        readback,value=readbacks[0]
+        self.assertTrue(value)
+        readback.finish(NS(values=[NS(type=1,bool_value=value)]))
+        self.assertTrue(self.op.route_started)
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(self.op.inflight_waypoint[0],1)
+
+    def test_different_saved_route_and_wrong_map_do_not_replace_active_queue(self):
+        self.add_route(3)
+        document=self.saved_route()
+        self.command('run',route=document)
+        before=(copy.deepcopy(self.op.planned_route),list(self.op.waypoints),self.op.goal_generation)
+        for fault in ('coordinates','map'):
+            other=copy.deepcopy(document)
+            if fault=='coordinates': other['waypoints'][1]['position'][0]+=.1
+            else: other['map']['fingerprint']='b'*64
+            result=self.command('load',route=other)
+            self.assertFalse(result['success'])
+        self.assertEqual((self.op.planned_route,list(self.op.waypoints),self.op.goal_generation),before)
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(self.parameter_calls,[True])
+
+    def test_cli_stop_cancels_pending_action_and_late_enable_cannot_restart(self):
+        self.add_route(3)
+        document=self.saved_route()
+        self.delay_action=True
+        self.command('run',route=document)
+        response=self.action_response_futures[-1]
+        self.assertTrue(self.command('stop')['stop_requested'])
+        self.assertFalse(self.enabled or self.op.waypoints or self.op.route_started)
+        response.finish(response.handle)
+        self.action_results[-1].finish(NS(status=5))
+        self.op.watchdog()
+        self.assertEqual(len(self.sent),1)
+        self.assertFalse(self.op.route_started or self.op.waypoints)
+        self.assertEqual(self.op.planned_route,document['waypoints'])
+        # A delayed enable acknowledgment must not reactivate a cleared queue.
+        self.setUp()
+        self.add_route(3)
+        self.delay_enable=True
+        self.command('start')
+        enable=self.enable_futures[-1]
+        self.command('stop')
+        self.enable_futures[-1].finish(NS(results=[NS(successful=True,reason='')]))
+        enable.finish(NS(results=[NS(successful=True,reason='')]))
+        self.op.watchdog()
+        self.assertFalse(self.op.route_started or self.op.waypoints or self.sent)
+
     def test_late_action_result_after_cancel_cannot_reopen_cleared_route(self):
         self.add_route()
         self.delay_action=True

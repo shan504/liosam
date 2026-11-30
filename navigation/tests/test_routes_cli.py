@@ -74,6 +74,29 @@ class RouteCommands(unittest.TestCase):
                 self.assertEqual(routes.main(['replace','2']),1)
             self.assertIn('编号不匹配',output.getvalue())
 
+    def test_start_stop_and_resume_need_no_route_file_or_ui(self):
+        for command in ('start','stop','resume'):
+            with self.subTest(command=command):
+                response=dict(success=True,message=command+' acknowledged')
+                with patch.object(routes,'request_route',return_value=response) as request, \
+                     patch.object(RouteStore,'load',side_effect=AssertionError('No file required')):
+                    output=io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(routes.main([command]),0)
+                    request.assert_called_once_with(command)
+                    self.assertIn(command+' acknowledged',output.getvalue())
+
+    def test_queue_report_explains_pause_without_requiring_new_fields(self):
+        response=self.queue_result()
+        self.assertIn('已暂停：True',routes.queue_report(response))
+        response['queue'].update(pause_reason='navigation',last_goal_status=6)
+        report=routes.queue_report(response)
+        self.assertIn('暂停原因：导航目标失败或被取消',report)
+        self.assertIn('最近目标状态：执行失败（6）',report)
+        response['queue']['last_goal_status']=[]
+        with self.assertRaisesRegex(RuntimeError,'最近目标状态无效'):
+            routes.queue_report(response)
+
     def test_queue_commands_transport_exact_schema_and_rejection(self):
         seen = []
         def docker(command, **kwargs):
@@ -191,6 +214,20 @@ class RouteCommands(unittest.TestCase):
                     self.assertEqual(routes.main(['--directory', temp, 'run', 'r']), 1)
                 self.assertIn('结果未确认', output.getvalue())
 
+    def test_same_route_cli_does_not_claim_reload_or_restart(self):
+        with tempfile.TemporaryDirectory() as temp:
+            route=document('yard','a',1.)
+            RouteStore(temp).save('r',route)
+            for command in ('load','run'):
+                with self.subTest(command=command), \
+                     patch.object(routes,'request_route',return_value=dict(
+                         success=True,reused=True,already_running=True,start_requested=False,message='unchanged')):
+                    output=io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(routes.main(['--directory',temp,command,'r']),0)
+                    self.assertIn('没有重复添加点位' if command=='load' else '没有重启',output.getvalue())
+                    self.assertNotIn('请求启用',output.getvalue())
+
     def test_local_file_validation_atomicity_and_copy_identity(self):
         with tempfile.TemporaryDirectory() as temp:
             store = RouteStore(temp)
@@ -209,7 +246,7 @@ class RouteCommands(unittest.TestCase):
 
 class ROSClientRetry(unittest.TestCase):
     def test_queue_protocol_validation_and_identical_replace_retry(self):
-        for command in ('check','replace'):
+        for command in ('check','replace','start','stop','resume'):
             request = dict(request_id=str(uuid4()),command=command)
             if command == 'replace':
                 request['number'] = 2
