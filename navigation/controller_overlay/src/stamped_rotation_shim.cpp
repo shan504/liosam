@@ -22,7 +22,9 @@ public:
     if (!primary_controller_) {
       throw std::runtime_error("Measured-time rotation shim could not load its primary controller");
     }
-    RCLCPP_INFO(logger_, "Go2 measured-time rotation shim configured; official footprint collision checks retained");
+    RCLCPP_INFO(logger_,
+      "Go2 measured-time rotation shim configured; turn_restrictions=disabled; "
+      "official footprint collision checks retained");
   }
 
   geometry_msgs::msg::TwistStamped computeVelocityCommands(
@@ -32,19 +34,19 @@ public:
   {
     // Keep the same age allowance as the project's Nav2 costmap. Never change
     // a TF/odometry timestamp or renew localization validity to satisfy a lookup.
-    if (!usable_pose_stamp(clock_->now().nanoseconds(),
+    if (!validPose(pose.pose) || !usable_pose_stamp(clock_->now().nanoseconds(),
         rclcpp::Time(pose.header.stamp).nanoseconds(), 0.6))
     {
       throw nav2_core::PlannerException("Measured controller pose is stale or unstamped");
     }
-    ForwardGuard command_guard;
+    PathContext path_context;
     {
       auto * grid = costmap_ros_->getCostmap();
       std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> grid_lock(*grid->getMutex());
       std::lock_guard<std::mutex> path_lock(mutex_);
-      command_guard = forwardGuardAtPose(pose, goal_checker);
+      path_context = pathContextAtPose(pose, goal_checker);
     }
-    if (command_guard.at_goal) {
+    if (path_context.at_goal) {
       // Position arrival does not authorize any final-heading rotation.
       // ControllerServer's actual goal checker still decides completion.
       geometry_msgs::msg::TwistStamped stopped;
@@ -75,12 +77,9 @@ public:
           // The official method retains acceleration limits and checks the
           // full swept footprint against the actual local costmap.
           auto command = brakingRotateCommand(angle, pose, velocity);
-          requireForwardCommand(command_guard, command, velocity);
           last_angular_vel_ = command.twist.angular.z;
           return command;
         }
-      } catch (const ForbiddenTurn &) {
-        throw;
       } catch (const std::runtime_error & error) {
         RCLCPP_DEBUG(logger_, "Measured-time path alignment unavailable: %s", error.what());
       }
@@ -89,118 +88,89 @@ public:
     if (in_rotation_) {
       RCLCPP_INFO_THROTTLE(logger_, *clock_, 1000,
         "shim_exit goal_bearing=%.3f local_bearing=%.3f; primary tracker resumes; last_yaw_command=%.3f",
-        command_guard.goal_bearing, command_guard.local_bearing, last_angular_vel_);
+        path_context.goal_bearing, path_context.local_bearing, last_angular_vel_);
     }
     in_rotation_ = false;
     auto command = primary_controller_->computeVelocityCommands(pose, velocity, goal_checker);
-    requireForwardCommand(command_guard, command, velocity);
     last_angular_vel_ = command.twist.angular.z;
     return command;
   }
 
 private:
-  struct ForbiddenTurn : nav2_core::PlannerException
-  {
-    using nav2_core::PlannerException::PlannerException;
-  };
-
-  struct ForwardGuard
+  struct PathContext
   {
     bool at_goal = false;
-    bool has_local = false;
     double goal_bearing = 0.0;
-    double local_bearing = 0.0;
-    double reaction_time = 0.0;
-    double acceleration = 0.0;
+    double local_bearing = std::numeric_limits<double>::quiet_NaN();
   };
 
-  [[noreturn]] void rejectTurn(const char * reason)
+  static bool validPose(const geometry_msgs::msg::Pose & pose)
   {
-    // With failure_tolerance=0, ControllerServer publishes zero on this
-    // exception. Do not keep an old accepted yaw command as permanent model
-    // momentum through the stop/replan cycle; measured yaw is still checked.
-    last_angular_vel_ = 0.0;
-    in_rotation_ = false;
-    throw ForbiddenTurn(reason);
+    const auto & p = pose.position;
+    const auto & q = pose.orientation;
+    const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+      std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w) &&
+      std::abs(norm - 1.0) <= 1e-3;
   }
 
-  ForwardGuard forwardGuardAtPose(
+  [[noreturn]] void rejectPath(const char * reason)
+  {
+    // With failure_tolerance=0, ControllerServer publishes zero on this
+    // exception. Discard the old command model when path data is unusable.
+    last_angular_vel_ = 0.0;
+    in_rotation_ = false;
+    throw nav2_core::PlannerException(reason);
+  }
+
+  PathContext pathContextAtPose(
     const geometry_msgs::msg::PoseStamped & pose, nav2_core::GoalChecker * goal_checker)
   {
+    PathContext context;
     if (current_path_.poses.empty() || current_path_.header.frame_id.empty()) {
-      throw nav2_core::PlannerException("Cannot check forward direction without a framed path");
+      throw nav2_core::PlannerException("Cannot track a path without poses and a frame");
     }
     geometry_msgs::msg::PoseStamped robot;
     if (!nav2_util::transformPoseInTargetFrame(
-        pose, robot, *tf_, current_path_.header.frame_id, 0.05))
+        pose, robot, *tf_, current_path_.header.frame_id, 0.05) || !validPose(robot.pose))
     {
-      throw nav2_core::PlannerException("Forward-only guard needs measured-time path TF");
+      throw nav2_core::PlannerException("Path tracking needs measured-time path TF");
     }
-    ForwardGuard guard;
-    guard.acceleration = max_angular_accel_;
-    guard.reaction_time = control_duration_ + std::clamp(
-      static_cast<double>(clock_->now().nanoseconds() -
-      rclcpp::Time(pose.header.stamp).nanoseconds()) / 1e9, 0.0, 0.6);
-    const auto & goal = current_path_.poses.back().pose.position;
-    geometry_msgs::msg::Pose tolerance;
-    geometry_msgs::msg::Twist velocity_tolerance;
-    guard.at_goal = goal_checker->getTolerances(tolerance, velocity_tolerance) &&
-      std::hypot(goal.x - robot.pose.position.x, goal.y - robot.pose.position.y) <= tolerance.position.x;
-    if (guard.at_goal) {
-      return guard;
-    }
-    const double yaw = tf2::getYaw(robot.pose.orientation);
-    guard.goal_bearing = heading_to_sample(robot.pose.position.x, robot.pose.position.y,
-      yaw, goal.x, goal.y);
     std::vector<PathPoint> points;
     points.reserve(current_path_.poses.size());
     for (const auto & point : current_path_.poses) {
-      points.push_back({point.pose.position.x, point.pose.position.y, point.pose.position.z});
+      const auto & p = point.pose.position;
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+        rejectPath("Path contains non-finite positions");
+      }
+      points.push_back({p.x, p.y, p.z});
     }
+    const auto & goal = current_path_.poses.back().pose.position;
+    geometry_msgs::msg::Pose tolerance;
+    geometry_msgs::msg::Twist velocity_tolerance;
+    context.at_goal = goal_checker->getTolerances(tolerance, velocity_tolerance) &&
+      std::hypot(goal.x - robot.pose.position.x, goal.y - robot.pose.position.y) <= tolerance.position.x;
+    if (context.at_goal) {
+      return context;
+    }
+    const double yaw = tf2::getYaw(robot.pose.orientation);
+    context.goal_bearing = heading_to_sample(robot.pose.position.x, robot.pose.position.y,
+      yaw, goal.x, goal.y);
     const auto * grid = costmap_ros_->getCostmap();
     const double search_distance = std::max(2.0 * forward_sampling_distance_,
       0.5 * std::max(grid->getSizeInMetersX(), grid->getSizeInMetersY()));
     ForwardPathSample projection;
-    guard.has_local = sample_forward_path(points, robot.pose.position.x, robot.pose.position.y,
-      forward_sampling_distance_, search_distance, projection);
-    if (guard.has_local) {
-      guard.local_bearing = heading_to_sample(robot.pose.position.x, robot.pose.position.y,
+    if (sample_forward_path(points, robot.pose.position.x, robot.pose.position.y,
+        forward_sampling_distance_, search_distance, projection) &&
+      std::hypot(projection.point.x - robot.pose.position.x,
+      projection.point.y - robot.pose.position.y) > 1e-6)
+    {
+      context.local_bearing = heading_to_sample(robot.pose.position.x, robot.pose.position.y,
         yaw, projection.point.x, projection.point.y);
     }
-    if (!forward_bearing(guard.goal_bearing) ||
-      (guard.has_local && !forward_bearing(guard.local_bearing)))
-    {
-      RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000,
-        "u_turn_blocked goal_bearing=%.3f local_bearing=%.3f; stop and replan",
-        guard.goal_bearing, guard.local_bearing);
-      rejectTurn("U-turn prohibited: goal or local path is behind the robot");
-    }
-    return guard;
-  }
-
-  void requireForwardCommand(
-    const ForwardGuard & guard, const geometry_msgs::msg::TwistStamped & command,
-    const geometry_msgs::msg::Twist & velocity)
-  {
-    if (guard.at_goal) {
-      return;
-    }
-    // Include the previous command and measured rotation so requesting zero
-    // or reversing yaw cannot erase the angular momentum in this model.
-    for (double speed : {command.twist.angular.z, velocity.angular.z, last_angular_vel_}) {
-      if (speed == std::numeric_limits<double>::max()) {
-        continue;
-      }
-      if (!turn_stays_forward(guard.goal_bearing, speed, guard.acceleration, guard.reaction_time) ||
-        (guard.has_local && !turn_stays_forward(
-          guard.local_bearing, speed, guard.acceleration, guard.reaction_time)))
-      {
-        RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000,
-          "u_turn_prediction_blocked goal_bearing=%.3f local_bearing=%.3f yaw=%.3f; stop and replan",
-          guard.goal_bearing, guard.local_bearing, speed);
-        rejectTurn("U-turn prohibited: predicted rotation leaves the forward half-plane");
-      }
-    }
+    // Optional diagnostics only. When the shim has no usable alignment
+    // sample, the primary controller retains responsibility for path tracking.
+    return context;
   }
 
   geometry_msgs::msg::TwistStamped brakingRotateCommand(
@@ -254,9 +224,11 @@ private:
     const double search_distance = std::max(2.0 * forward_sampling_distance_,
       0.5 * std::max(grid->getSizeInMetersX(), grid->getSizeInMetersY()));
     if (!sample_forward_path(points, robot_in_path.pose.position.x,
-        robot_in_path.pose.position.y, forward_sampling_distance_, search_distance, projection))
+        robot_in_path.pose.position.y, forward_sampling_distance_, search_distance, projection) ||
+      std::hypot(projection.point.x - robot_in_path.pose.position.x,
+      projection.point.y - robot_in_path.pose.position.y) <= 1e-6)
     {
-      throw nav2_core::PlannerException("No forward path sample; primary controller handles path end");
+      throw nav2_core::PlannerException("No alignment direction; primary controller handles this path");
     }
     geometry_msgs::msg::PoseStamped point;
     point.header = current_path_.header;

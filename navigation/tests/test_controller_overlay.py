@@ -145,7 +145,7 @@ int main() {
         self.compile_override(harness)
 
     @unittest.skipUnless(shutil.which('g++'), 'g++ unavailable')
-    def test_production_projection_replans_forbidden_reverse_and_measured_frames(self):
+    def test_production_projection_replans_turns_and_measured_frames(self):
         self.compile_override(r'''
 #include <cassert>
 #include "stamped_rotation_shim.cpp"
@@ -176,7 +176,7 @@ int main() {
     // The real override must now use x=1.4, retaining its interpolated Z.
     assert(std::abs(go2_navigation::heading_to_sample(.8,0.,0.,.25,0.))>3.);
     plugin.setPlan(path_in_map(*buffer, 0., 10.));
-    const int before=contract::rotate_calls;
+    int before=contract::rotate_calls;
     const auto straight=plugin.computeVelocityCommands(pose, {}, &checker);
     assert(contract::rotate_calls==before && straight.twist.linear.x>0.);
     assert(std::abs(buffer->sample_z-(buffer->map_z+.38))<1e-12);
@@ -187,99 +187,194 @@ int main() {
       plugin.computeVelocityCommands(pose, {}, &checker);
       assert(contract::rotate_calls==before);
     }
-    // User policy forbids even a new short goal behind the robot.
+    // A real new goal behind may use the official collision-checked turn.
     plugin.setPlan(path_in_map(*buffer, .8, .3));
-    bool blocked=false;
-    try {plugin.computeVelocityCommands(pose, {}, &checker);}
-    catch(const nav2_core::PlannerException &) {blocked=true;}
-    assert(blocked && contract::rotate_calls==before);
+    const auto reversed=plugin.computeVelocityCommands(pose, {}, &checker);
+    assert(std::abs(reversed.twist.angular.z)>0.);
+    assert(reversed.twist.angular.z==contract::checked_yaw);
+    assert(contract::rotate_calls==++before);
     // Actual XY goal tolerance, not path length/lookahead, governs arrival.
     plugin.setPlan(path_in_map(*buffer, .8, .6));
     assert(plugin.computeVelocityCommands(pose, {}, &checker).twist.linear.x==0.);
     assert(contract::rotate_calls==before);
-    // Do not chase the artificially clipped local-search endpoint at x=2.
+    // A clipped projection prefix delegates to DWB instead of making the
+    // shim turn toward its artificial endpoint. This fixture only verifies
+    // delegation; actual DWB trajectory/footprint checks run inside Nav2.
     pose.pose.position.x=4.;
     plugin.setPlan(path_in_map(*buffer, 0., 10.));
-    assert(plugin.computeVelocityCommands(pose, {}, &checker).twist.linear.x>0.);
-    assert(contract::rotate_calls==before);
-    // Nor chase an already passed real endpoint, even outside XY tolerance.
+    int primary_before=contract::dwb_calls;
+    plugin.computeVelocityCommands(pose, {}, &checker);
+    assert(contract::rotate_calls==before && contract::dwb_calls==primary_before+1);
+    // An already passed endpoint also delegates rather than chasing it.
     pose.pose.position.x=3.5;
     plugin.setPlan(path_in_map(*buffer, 0., 3.));
-    blocked=false;
-    try {plugin.computeVelocityCommands(pose, {}, &checker);}
-    catch(const nav2_core::PlannerException &) {blocked=true;}
-    assert(blocked && contract::rotate_calls==before);
+    primary_before=contract::dwb_calls;
+    plugin.computeVelocityCommands(pose, {}, &checker);
+    assert(contract::rotate_calls==before && contract::dwb_calls==primary_before+1);
   }
 }
 ''')
 
     @unittest.skipUnless(shutil.which('g++'), 'g++ unavailable')
-    def test_forward_only_policy_covers_primary_predictions_arrival_and_recovery(self):
+    def test_all_turn_angles_reach_official_collision_checks(self):
         self.compile_override(r'''
 #include <cassert>
 #include "stamped_rotation_shim.cpp"
 class Probe: public go2_navigation::StampedRotationShimController {
 public:
-  void tracking(double speed=0.) {path_updated_=false; in_rotation_=false; last_angular_vel_=speed;}
-  double remembered_speed() const {return last_angular_vel_;}
+  void tracking() {path_updated_=false; in_rotation_=false;}
   void enable_final_heading() {rotate_to_goal_heading_=true;}
+};
+int main() {
+  for(double degrees : {-180., -175., -100., -90., 90., 100., 175., 180.}) {
+    Probe plugin;
+    auto buffer=std::make_shared<tf2_ros::Buffer>();
+    auto costmap=std::make_shared<nav2_costmap_2d::Costmap2DROS>();
+    plugin.configure({}, "FollowPath", buffer, costmap);
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header.frame_id="odom"; pose.header.stamp.sec=99; pose.header.stamp.nanosec=750000000;
+    nav2_core::GoalChecker checker;
+    const double angle=degrees*std::acos(-1.)/180.;
+    nav_msgs::msg::Path path;
+    path.header.frame_id="map"; path.poses.resize(2);
+    path.poses.back().pose.position.x=3.*std::cos(angle);
+    path.poses.back().pose.position.y=3.*std::sin(angle);
+    plugin.setPlan(path);
+    const int rotations=contract::rotate_calls;
+    bool rejected=false;
+    try {
+      const auto command=plugin.computeVelocityCommands(pose, {}, &checker);
+      assert(command.twist.angular.z*angle>0. && command.twist.linear.x==0.);
+      assert(command.twist.angular.z==contract::checked_yaw);
+    } catch(const nav2_core::PlannerException &) {rejected=true;}
+    assert(!rejected);
+    assert(contract::rotate_calls==rotations+1);
+    // DWB moving curves also have no added bearing or accumulated-yaw gate.
+    plugin.tracking(); contract::primary_yaw=std::copysign(.2, angle);
+    const auto moving=plugin.computeVelocityCommands(pose, {}, &checker);
+    assert(moving.twist.linear.x>0. && moving.twist.angular.z==contract::primary_yaw);
+    // XY arrival never requests a final-heading spin.
+    path.poses.back().pose.position.x=-.2; path.poses.back().pose.position.y=0.;
+    plugin.setPlan(path); plugin.enable_final_heading(); contract::primary_yaw=1.2;
+    const int calls=contract::rotate_calls+contract::dwb_calls;
+    const auto stopped=plugin.computeVelocityCommands(pose, {}, &checker);
+    assert(stopped.twist.linear.x==0. && stopped.twist.angular.z==0.);
+    assert(contract::rotate_calls+contract::dwb_calls==calls);
+  }
+}
+''')
+
+    @unittest.skipUnless(shutil.which('g++'), 'g++ unavailable')
+    def test_local_direction_allows_bends_with_distant_side_or_rear_endpoints(self):
+        self.compile_override(r'''
+#include <cassert>
+#include "stamped_rotation_shim.cpp"
+int main() {
+  for (int frame=0; frame<2; ++frame) {
+    go2_navigation::StampedRotationShimController plugin;
+    auto buffer=std::make_shared<tf2_ros::Buffer>();
+    auto costmap=std::make_shared<nav2_costmap_2d::Costmap2DROS>();
+    if(frame) {buffer->map_x=173.5; buffer->map_y=-49.; buffer->map_yaw=1.3; buffer->map_z=2.7;}
+    plugin.configure({}, "FollowPath", buffer, costmap);
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header.frame_id="odom"; pose.header.stamp.sec=99; pose.header.stamp.nanosec=750000000;
+    nav2_core::GoalChecker checker;
+    auto point=[&](double x, double y) {
+      geometry_msgs::msg::PoseStamped p;
+      p.pose.position.x=buffer->map_x+std::cos(buffer->map_yaw)*x-std::sin(buffer->map_yaw)*y;
+      p.pose.position.y=buffer->map_y+std::sin(buffer->map_yaw)*x+std::cos(buffer->map_yaw)*y;
+      p.pose.position.z=buffer->map_z+.2;
+      return p;
+    };
+    for(double sign : {-1., 1.}) {
+      for(double local : {.041, .043, .045}) {
+        // The first two endpoint bearings reproduce the field log; the third
+        // is a larger detour with a forward local segment and rear endpoint.
+        for(double goal : {-1.564, -1.598, -2.2}) {
+          nav_msgs::msg::Path path;
+          path.header.frame_id="map";
+          path.poses={point(0.,0.), point(3.*std::cos(local), sign*3.*std::sin(local)),
+            point(20.494*std::cos(goal), sign*20.494*std::sin(goal))};
+          plugin.setPlan(path);
+          contract::primary_yaw=sign*.061;
+          const int rotations=contract::rotate_calls, tracking=contract::dwb_calls;
+          // Exercise both new-plan alignment and subsequent DWB-only ticks.
+          for(int tick=0; tick<2; ++tick) {
+            const auto command=plugin.computeVelocityCommands(pose, {}, &checker);
+            assert(command.twist.linear.x>0.);
+            assert(command.twist.angular.z==sign*.061);
+            assert(command.header.stamp.sec==99 && command.header.stamp.nanosec==750000000);
+          }
+          assert(contract::rotate_calls==rotations && contract::dwb_calls==tracking+2);
+        }
+      }
+    }
+    // A larger valid local alignment must also reach the actual shim branch,
+    // even when the endpoint lies behind on the other side of the detour.
+    for(double sign : {-1., 1.}) {
+      nav_msgs::msg::Path path;
+      path.header.frame_id="map";
+      path.poses={point(0.,0.), point(3.*std::cos(.7), sign*3.*std::sin(.7)),
+        point(20.494*std::cos(-2.2), sign*20.494*std::sin(-2.2))};
+      plugin.setPlan(path);
+      const int rotations=contract::rotate_calls, tracking=contract::dwb_calls;
+      const auto command=plugin.computeVelocityCommands(pose, {}, &checker);
+      assert(contract::rotate_calls==rotations+1 && contract::dwb_calls==tracking);
+      assert(command.twist.linear.x==0. && sign*command.twist.angular.z>0.);
+      assert(command.twist.angular.z==contract::checked_yaw);
+    }
+    for(auto stamp : buffer->requests) assert(stamp==99750000000LL);
+  }
+}
+''')
+
+    @unittest.skipUnless(shutil.which('g++'), 'g++ unavailable')
+    def test_invalid_paths_reject_but_missing_alignment_delegates_to_primary(self):
+        self.compile_override(r'''
+#include <cassert>
+#include "stamped_rotation_shim.cpp"
+class Probe: public go2_navigation::StampedRotationShimController {
+public:
+  void tracking() {path_updated_=false; in_rotation_=false; last_angular_vel_=0.;}
 };
 int main() {
   Probe plugin;
   auto buffer=std::make_shared<tf2_ros::Buffer>();
   auto costmap=std::make_shared<nav2_costmap_2d::Costmap2DROS>();
   plugin.configure({}, "FollowPath", buffer, costmap);
-  nav_msgs::msg::Path path;
-  path.header.frame_id="map"; path.poses.resize(2); path.poses.back().pose.position.x=10.;
   geometry_msgs::msg::PoseStamped pose;
   pose.header.frame_id="odom"; pose.header.stamp.sec=99; pose.header.stamp.nanosec=750000000;
   nav2_core::GoalChecker checker;
-  auto heading=[&](double yaw) {
-    pose.pose.orientation.z=std::sin(yaw/2.); pose.pose.orientation.w=std::cos(yaw/2.);
+  auto point=[](double x) {
+    geometry_msgs::msg::PoseStamped p; p.pose.position.x=x; return p;
   };
-  auto rejected=[&](geometry_msgs::msg::Twist velocity=geometry_msgs::msg::Twist{}) {
-    try {plugin.computeVelocityCommands(pose, velocity, &checker);}
-    catch(const nav2_core::PlannerException &) {return true;}
-    return false;
-  };
-  plugin.setPlan(path);
-  // Ordinary gentle turns in BOTH directions remain available in DWB.
-  for(double yaw : {-.2, .2}) {
-    plugin.tracking(); contract::primary_yaw=yaw;
-    assert(plugin.computeVelocityCommands(pose, {}, &checker).twist.angular.z==yaw);
+  std::vector<std::vector<geometry_msgs::msg::PoseStamped>> cases={
+    {}, {point(0.),point(NAN),point(3.)},
+    {point(3.)}, {point(3.),point(3.)},
+    // Exactly one lookahead of path returns to the robot: the shim must not
+    // invent a heading from atan2(0,0). Let DWB assess the remaining path.
+    {point(0.),point(.3),point(0.),point(3.)}};
+  for(size_t index=0; index<cases.size(); ++index) {
+    for(bool tracking : {false,true}) {
+      nav_msgs::msg::Path path; path.header.frame_id="map"; path.poses=cases[index];
+      plugin.setPlan(path);
+      if(tracking) plugin.tracking();
+      // Nonzero heading makes a fabricated atan2(0,0) cause a spurious turn.
+      pose.pose.orientation.z=std::sin(.7/2.); pose.pose.orientation.w=std::cos(.7/2.);
+      const int rotations=contract::rotate_calls, primary=contract::dwb_calls;
+      bool blocked=false;
+      try {plugin.computeVelocityCommands(pose, {}, &checker);}
+      catch(const nav2_core::PlannerException &) {blocked=true;}
+      assert(blocked==(index<2));
+      assert(contract::rotate_calls==rotations);
+      assert(contract::dwb_calls==primary+(blocked ? 0 : 1));
+    }
   }
-  // A previously accepted path cannot bypass the guard when path_updated=false.
-  heading(std::acos(-1.)); plugin.tracking();
-  const int before=contract::dwb_calls;
-  assert(rejected() && contract::dwb_calls==before);
-  // Front goal, but a local path curling behind, is also prohibited.
-  heading(0.);
-  auto folded=path;
-  folded.poses.insert(folded.poses.begin()+1, geometry_msgs::msg::PoseStamped{});
-  folded.poses[1].pose.position.x=-.8;
-  plugin.setPlan(folded); plugin.tracking();
-  assert(rejected() && contract::dwb_calls==before);
-  // A DWB command that would turn away across 90 degrees must be blocked.
-  plugin.setPlan(path); plugin.tracking(); heading(-1.2); contract::primary_yaw=-1.2;
-  assert(rejected() && contract::dwb_calls==before+1);
-  assert(plugin.remembered_speed()==0.);
-  // Old accepted yaw momentum is cleared on rejection, so stop/replan can
-  // recover. Actual measured yaw still prevents a premature restart.
-  plugin.setPlan(path); plugin.tracking(1.2); heading(1.0); contract::primary_yaw=0.;
-  assert(rejected() && plugin.remembered_speed()==0.);
-  geometry_msgs::msg::Twist moving; moving.angular.z=1.2;
-  assert(rejected(moving));
+  pose.pose.orientation.z=0.; pose.pose.orientation.w=1.;
+  // A fresh usable path can resume after the rejection; no permanent latch.
+  nav_msgs::msg::Path path; path.header.frame_id="map"; path.poses={point(0.),point(3.)};
   plugin.setPlan(path);
-  const auto recovered=plugin.computeVelocityCommands(pose, {}, &checker);
-  assert(recovered.twist.angular.z<0.);
-  // XY arrival sends zero even if final-heading rotation is enabled elsewhere.
-  auto arrived=path; arrived.poses.back().pose.position.x=-.2;
-  plugin.setPlan(arrived); plugin.enable_final_heading(); heading(0.); contract::primary_yaw=1.2;
-  const int calls=contract::dwb_calls+contract::rotate_calls;
-  const auto stopped=plugin.computeVelocityCommands(pose, {}, &checker);
-  assert(stopped.twist.linear.x==0. && stopped.twist.angular.z==0.);
-  assert(stopped.header.stamp.sec==99 && stopped.header.stamp.nanosec==750000000);
-  assert(contract::dwb_calls+contract::rotate_calls==calls);
+  assert(plugin.computeVelocityCommands(pose, {}, &checker).twist.linear.x>0.);
 }
 ''')
 
@@ -384,7 +479,7 @@ int main() {
   assert(!sample_forward_path({{0.,0.}, {10.,0.}}, 4., 0., .6, 2., sample));
   assert(!sample_forward_path({{0.,0.}, {1.,0.}}, 1.5, 0., .6, 2., sample));
   assert(sample_forward_path({{0.,0.}, {-.5,0.}}, 0., 0., .6, 2., sample));
-  assert(!forward_bearing(heading_to_sample(0.,0.,0.,sample.point.x,sample.point.y)));
+  assert(std::abs(heading_to_sample(0.,0.,0.,sample.point.x,sample.point.y))>3.);
   assert(sample_forward_path({{0.,0.}, {.3,0.}, {.3,1.}}, .2, 0., .6, 2., sample));
   assert(std::abs(sample.point.x-.3)<1e-12 && std::abs(sample.point.y-.5)<1e-12);
   assert(sample_forward_path({{0.,0.}, {0.,0.}, {2.,0.}, {2.,2.}, {0.,2.},
@@ -393,15 +488,10 @@ int main() {
   assert(!sample_forward_path({{0.,0.}, {0.,0.}}, 0., 0., .6, 2., sample));
   assert(!sample_forward_path({{0.,0.}, {NAN,0.}}, 0., 0., .6, 2., sample));
   for(double sign : {-1.,1.}) {
-    assert(forward_bearing(sign*std::acos(-1.)/2.));
-    assert(!forward_bearing(sign*1.6));
-    assert(turn_stays_forward(sign*1.2, sign*.4, 1.6, .35));
-    assert(!turn_stays_forward(sign*1.2, -sign*1.2, 1.6, .35));
     assert(braking_angular_speed(sign*.25,1.2,1.6,.35)<.5);
   }
   assert(braking_angular_speed(.25,1.2,1.6,.35)<braking_angular_speed(1.2,1.2,1.6,.35));
   assert(braking_angular_speed(.25,1.2,1.6,.35)<braking_angular_speed(.25,1.2,1.6,.1));
-  assert(!turn_stays_forward(0.,10.,1.6,.35));
 }
 '''
         with tempfile.TemporaryDirectory() as directory:

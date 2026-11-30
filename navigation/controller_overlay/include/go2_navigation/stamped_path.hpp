@@ -96,7 +96,7 @@ inline bool sample_forward_path(
     return false;
   }
   // A short path still supplies its endpoint. The caller enforces the
-  // forward-only policy and actual XY goal tolerance separately.
+  // actual XY goal tolerance separately.
   const double target = std::min(distance.back(), progress + lookahead);
   for (size_t i = 1; i < path.size(); ++i) {
     const double length = distance[i] - distance[i - 1];
@@ -130,25 +130,5 @@ inline double braking_angular_speed(
   return std::min(maximum_speed, stopping_speed);
 }
 
-inline bool forward_bearing(double angle)
-{
-  return std::isfinite(angle) && std::abs(angle) <= std::acos(-1.0) * 0.5 + 1e-9;
-}
-
-inline bool turn_stays_forward(
-  double bearing, double angular_speed, double acceleration, double reaction_time)
-{
-  if (!forward_bearing(bearing) || !std::isfinite(angular_speed) ||
-    !std::isfinite(acceleration) || acceleration <= 0.0 ||
-    !std::isfinite(reaction_time) || reaction_time < 0.0)
-  {
-    return false;
-  }
-  // Do not normalize this angle: a complete turn must not wrap back to a
-  // seemingly forward direction. This is a command/braking envelope only.
-  const double turn = angular_speed * reaction_time +
-    angular_speed * std::abs(angular_speed) / (2.0 * acceleration);
-  return forward_bearing(bearing - turn);
-}
 }  // namespace go2_navigation
 #endif

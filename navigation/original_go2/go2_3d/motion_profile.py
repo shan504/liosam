@@ -31,7 +31,7 @@ PROGRESS_ANGLE = 0.20
 
 def configure_navigation(nav):
     controller = nav['controller_server']['ros__parameters']
-    # A forbidden turn must stop this FollowPath attempt and return to the
+    # A controller failure must stop this FollowPath attempt and return to the
     # bounded Wait/replan BT, even if the SDK preset tolerates failures forever.
     controller['failure_tolerance'] = 0.0
     follow = controller['FollowPath']
