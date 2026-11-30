@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 from geometry import (filter_points, first_map_pose, pose_matrix, quaternion_from_matrix,
                       rotation_angle, transform_points)
 from localization_hold import OdometryBudget
+from native_worker import WorkerError
 
 
 class ClockTime:
@@ -50,7 +51,7 @@ def production_process(namespace):
     tree = ast.parse((ROOT / 'mapper.py').read_text())
     mapper = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Mapper')
     mapper.bases = []
-    names = {'process', 'publish_map'}
+    names = {'process', 'publish_map', 'call_localization'}
     mapper.body = [n for n in mapper.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert {n.name for n in mapper.body} == names
     errors = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'ScanMatchUnavailable']
@@ -64,6 +65,15 @@ def production_process(namespace):
     return namespace['Mapper']
 
 
+def production_backend(namespace):
+    """Execute the real isolated backend algorithm with fake native kernels."""
+    tree = ast.parse((ROOT / 'localization_backend.py').read_text())
+    backend = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'LocalizationBackend')
+    exec(compile(ast.Module(body=[backend], type_ignores=[]),
+                 str(ROOT / 'localization_backend.py'), 'exec'), namespace)
+    return namespace['LocalizationBackend']
+
+
 class LocalizationDeadline(unittest.TestCase):
     def setUp(self):
         self.reset()
@@ -72,6 +82,8 @@ class LocalizationDeadline(unittest.TestCase):
         self.monotonic = 500.
         self.ros_ns = 100_000_000_000
         self.align_hook = self.serialize_hook = None
+        self.worker_failure = None
+        self.worker_calls = []
         self.accepted = True
         self.align_calls = []
         self.solve_source_points = []
@@ -117,8 +129,12 @@ class LocalizationDeadline(unittest.TestCase):
                   filter_points=filter_points,
                   align=align, xyz_message=self.serialize, transform_points=transform_points,
                   first_map_pose=first_map_pose, pose_matrix=pose_matrix,
-                  quaternion_from_matrix=quaternion_from_matrix, rotation_angle=rotation_angle)
+                  quaternion_from_matrix=quaternion_from_matrix, rotation_angle=rotation_angle,
+                  WorkerError=WorkerError,
+                  Match=lambda accepted, transform, fitness, rmse, reason: Obj(
+                      accepted=accepted, transform=transform, fitness=fitness, rmse=rmse, reason=reason))
         Mapper = production_process(ns)
+        self.backend_namespace = ns
         self.node = n = Mapper()
         n.p = yaml.safe_load((ROOT / 'gicp.yaml').read_text())['go2_gicp']['ros__parameters']
         n.p.update(mode=mode, scan_window=.5, map_frame='map')
@@ -147,6 +163,17 @@ class LocalizationDeadline(unittest.TestCase):
         n.localization_points = self.map_points.copy()
         n.static_map_published = False
         n.localization_target = Obj(get=Mock(return_value=Obj(coarse=coarse, fine=fine)))
+        Backend = production_backend(ns)
+        backend = Backend.__new__(Backend)
+        backend.p, backend.target = n.p, n.localization_target
+
+        def worker_call(method, *args, timeout):
+            self.worker_calls.append((method, timeout))
+            if self.worker_failure is not None:
+                raise self.worker_failure
+            return getattr(backend, method)(*args)
+
+        n.localization_worker = Obj(call=Mock(side_effect=worker_call))
         n.mapping_store = None
         n.odom_budget = OdometryBudget()
         n.registered_pub = Obj(publish=Mock())
@@ -361,6 +388,80 @@ class LocalizationDeadline(unittest.TestCase):
         np.testing.assert_array_equal(n.accepted_odom, accepted_odom)
         n.registered_pub.publish.assert_not_called()
         n.normal_recovery_confirmation.assert_not_called()
+
+    def test_worker_timeout_never_commits_and_preserves_previous_scan_authority(self):
+        n = self.node
+        n.process()
+        accepted_time, accepted_correction = n.last_accepted, n.correction.copy()
+        n.registered_pub.publish.reset_mock()
+        n.normal_recovery_confirmation.reset_mock()
+        self.monotonic += .2
+        self.ros_ns += 200_000_000
+        self.set_input(self.ros_ns-100_000_000, 500.1)
+        self.worker_failure = WorkerError('Native worker deadline exceeded')
+        n.process()
+        self.assertIn('worker unavailable', n.last_failure)
+        self.assertEqual(n.last_accepted, accepted_time)
+        np.testing.assert_array_equal(n.correction, accepted_correction)
+        n.registered_pub.publish.assert_not_called()
+        n.normal_recovery_confirmation.assert_not_called()
+
+    def test_output_rpc_uses_remaining_source_budget_and_old_generation_cannot_commit(self):
+        n = self.node
+        # Bootstrap has two solver phases in the child. Both consume the same
+        # original source budget, and the output RPC receives only what remains.
+        def short_solve():
+            self.monotonic += .2
+            self.ros_ns += 200_000_000
+        self.align_hook = short_solve
+        n.process()
+        self.assertEqual([name for name, _ in self.worker_calls], ['solve', 'voxel_output'])
+        self.assertAlmostEqual(self.worker_calls[0][1], 1.8)
+        self.assertAlmostEqual(self.worker_calls[1][1], 1.4)
+        self.assertEqual(n.last_accepted, 499.8)
+        # A source already outside either deadline must not enter the worker.
+        n = self.reset()
+        self.set_input(self.ros_ns-2_200_000_000, 499.8)
+        n.process()
+        self.assertEqual(self.worker_calls, [])
+        self.assert_not_committed()
+
+    def test_quality_rejections_are_results_and_do_not_need_worker_restart(self):
+        n = self.node
+        self.accepted = False
+        n.process()
+        self.assertEqual([name for name, _ in self.worker_calls], ['solve'])
+        self.assertEqual(len(self.align_calls), 1)  # rejected coarse never runs fine
+        self.assertIn('Initial coarse GICP overlap/residual rejected', n.last_failure)
+        self.assert_not_committed()
+
+    def test_backend_reopens_selected_map_cache_and_warms_target_before_live_work(self):
+        for name, origin in [('synthetic_room', [0., 0., -.3]),
+                             ('synthetic_farm', [24., -17., 1.6])]:
+            with self.subTest(map=name):
+                points = self.map_points + origin
+                points.setflags(write=False)
+                spatial_index = Obj(points=points)
+                load_assets = Mock(return_value=spatial_index)
+                target = Obj(get=Mock())
+                target_factory = Mock(return_value=target)
+                namespace = dict(self.backend_namespace, Path=Path,
+                                 o3d=Obj(__version__='0.14.1'),
+                                 load_localization_assets=load_assets,
+                                 LocalizationTarget=target_factory)
+                Backend = production_backend(namespace)
+                backend = Backend('/maps/'+name, self.node.p, np.array(origin))
+                load_assets.assert_called_once_with(
+                    Path('/maps/'+name), self.node.p['localization_voxel_size'], '0.14.1')
+                self.assertIs(target_factory.call_args.args[0], points)
+                self.assertIs(target_factory.call_args.kwargs['spatial_index'], spatial_index)
+                self.assertEqual(target_factory.call_args.kwargs['fine_limit'],
+                                 self.node.p['localization_max_target_points'])
+                np.testing.assert_array_equal(target.get.call_args.args[0], origin)
+                self.assertEqual(backend.worker_info['open3d_version'], '0.14.1')
+                self.assertEqual(backend.worker_info['map_cache'], 'prepared_mmap')
+                self.assertTrue(backend.worker_info['target_warmed'])
+                self.assertFalse(points.flags.writeable)
 
     def test_mapping_uses_original_target_and_commits_without_localization_cache(self):
         n = self.reset(mode='mapping')

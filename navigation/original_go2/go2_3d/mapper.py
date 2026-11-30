@@ -25,7 +25,7 @@ from geometry_msgs.msg import TransformStamped, PoseWithCovarianceStamped
 from tf2_ros import Buffer, TransformListener, TransformBroadcaster, TransformException
 from geometry import (pose_matrix, quaternion_from_matrix, transform_points,
                       cloud_xyz, filter_points, rotation_angle, ObservedGrid, planar_pose, first_map_pose)
-from registration import cloud, align, static_correction_is_consistent, blend_correction, odometry_is_stationary
+from registration import Match, cloud, align, static_correction_is_consistent, blend_correction, odometry_is_stationary
 from ros_cloud import xyz_message
 from ground import body_seed_position
 from terrain import load_terrain
@@ -35,9 +35,9 @@ from mapping_store import MappingStore
 from loop_closure import LoopConfig
 from mapping_loop import MappingLoopWorker
 from mapping_rebuild import MappingObservation
-from relocalization import Relocalizer, RecoveryConfig
-from localization_recovery import RecoveryWorker, RecoveryJob
-from localization_target import LocalizationTarget, bounded_cloud
+from relocalization import RecoveryConfig
+from localization_recovery import RecoveryWorker, RecoveryJob, RemoteRelocalizer
+from native_worker import SpawnWorker, WorkerError
 from runtime_map_cache import pcd_xyz, load_localization_assets
 
 INITIAL_POSE_WAIT_SECONDS = 10.0
@@ -198,6 +198,7 @@ class Mapper(Node):
         self.recovery_last_queued = float('-inf')
         self.recovery_report = dict(state='idle', epoch=0, confirmations=0,
                                     reason='waiting for initial accepted localization')
+        self.localization_worker = None
         if self.p['mode'] == 'localization':
             directory = Path(self.p['map_directory'])
             self.map_metadata = yaml.safe_load((directory/'metadata.yaml').read_text())
@@ -219,15 +220,16 @@ class Mapper(Node):
                 spatial_index = None
                 self.get_logger().warning('No prepared localization cache; preparing legacy in-memory target')
                 self.localization_points = np.asarray(cloud(self.points,self.p['localization_voxel_size']).points).copy()
-            self.localization_target = LocalizationTarget(
-                self.localization_points, radius=self.p['localization_submap_radius'],
-                coarse_voxel=self.p['localization_coarse_voxel'],
-                fine_voxel=self.p['localization_voxel_size'],
-                fine_limit=self.p['localization_max_target_points'], spatial_index=spatial_index)
-            if self.saved_start_pose is not None:
-                # Build the first immutable target before subscribing to live
-                # scans, so cold-start normal estimation does not age a scan.
-                self.localization_target.get(self.saved_start_pose[:3,3])
+            # Spawn before subscribing to live scans. Old Open3D GICP, normal
+            # estimation and voxel calls can hold the GIL, so executor threads
+            # alone cannot keep this process's odometry/TF callbacks runnable.
+            self.localization_worker = SpawnWorker(
+                'localization_backend', 'LocalizationBackend',
+                args=(str(directory), self.p),
+                kwargs={'warm_start_xyz': (None if self.saved_start_pose is None else
+                                          self.saved_start_pose[:3, 3].copy())})
+            self.get_logger().info('Isolated localization worker ready: '+
+                                   json.dumps(self.localization_worker.status(), sort_keys=True))
             self.get_logger().info(
                 'Localization: cached bounded GICP; initial correspondence '
                 f'{self.p["localization_initial_correspondence"]:.2f}m, initial correction limit '
@@ -266,7 +268,7 @@ class Mapper(Node):
         if self.external_backend:
             self.create_subscription(Bool, '/mapping/backend_ready', self.backend_readiness, retained)
         self.recovery_pub = self.create_publisher(String, '/localization/recovery', retained)
-        self.recovery_worker = (RecoveryWorker(Relocalizer(self.localization_points, self.recovery_config),
+        self.recovery_worker = (RecoveryWorker(RemoteRelocalizer(self.localization_points, self.recovery_config),
                                                self.recovery_completed)
                                 if self.p['mode'] == 'localization' and self.p['auto_relocalization'] else None)
         self.loop_worker = (MappingLoopWorker(
@@ -310,8 +312,16 @@ class Mapper(Node):
 
     def cloud_diagnostics(self):
         with self.lock:
+            odom = getattr(self, 'navigation_odom_timing', {})
+            worker = getattr(self, 'localization_worker', None)
+            solver = worker.status() if worker is not None and hasattr(worker, 'status') else {}
             return ('clouds_'+' '.join(f'{name}={count}' for name,count in self.cloud_counts.items())+
-                    f' pending={len(self.pending_clouds)}')
+                    f' pending={len(self.pending_clouds)}'
+                    f' odom_received={odom.get("received", 0)}'
+                    f' odom_input_age_s={odom.get("source_age_s", "unknown")}'
+                    f' odom_callback_gap_s={odom.get("callback_gap_s", "unknown")}'
+                    f' solver_pid={solver.get("worker_pid", "unknown")}'
+                    f' solver_elapsed_s={solver.get("last_elapsed_s", "unknown")}')
 
     def receive_cloud(self, message):
         received = time.monotonic()
@@ -613,6 +623,26 @@ class Mapper(Node):
         with self.lock:
             self.backend_ready = bool(message.data)
 
+    def call_localization(self, method, source_received, source_stamp, *args):
+        """Wait outside the state lock; IPC waiting releases this process's GIL.
+
+        Both RPCs share the ORIGINAL contributing scan's two-clock deadline.
+        A successful child reply never renews the source age or localization
+        acceptance; all validity, innovation and generation checks remain here.
+        """
+        limit = self.p['localization_result_timeout']
+        receipt_age = time.monotonic() - source_received
+        stamp_age = (self.get_clock().now() - Time.from_msg(source_stamp)).nanoseconds / 1e9
+        remaining = min(limit - receipt_age, limit - stamp_age)
+        if receipt_age < 0.0 or stamp_age < -0.1 or remaining <= 0.0:
+            raise ScanMatchUnavailable(
+                f'Registration result too old before {method}; source_age={receipt_age:.3f}s '
+                f'stamp_age={stamp_age:.3f}s limit={limit:.3f}s')
+        try:
+            return self.localization_worker.call(method, *args, timeout=remaining)
+        except WorkerError as error:
+            raise ScanMatchUnavailable(f'Isolated localization worker unavailable: {error}') from error
+
     def process(self):
         started = time.monotonic()
         target_count = registration_count = 0
@@ -678,12 +708,11 @@ class Mapper(Node):
                     source_received <= self.last_accepted):
                 raise ScanMatchUnavailable('No new contributing scan; previous geometry cannot renew acceptance')
             input_points = filter_points(np.vstack(frames), max_range=scan_radius)
-            source = (bounded_cloud(input_points, self.p['localization_voxel_size'],
-                                    self.p['localization_max_source_points'])
-                      if self.p['mode'] == 'localization' else cloud(input_points, self.p['voxel_size']))
-            registration_count = len(source.points)
-            if len(source.points) < 100:
-                raise ScanMatchUnavailable('Too few finite/range-filtered cloud points')
+            if not localizing:
+                source = cloud(input_points, self.p['voxel_size'])
+                registration_count = len(source.points)
+                if len(source.points) < 100:
+                    raise ScanMatchUnavailable('Too few finite/range-filtered cloud points')
             # Predict from the last accepted measurement, not the lagging
             # output filter. At a waypoint stop a sparse/repeating scan can
             # otherwise chase filter residual into a different ICP basin.
@@ -713,33 +742,12 @@ class Mapper(Node):
                 # guess rather than starting from a coarse, potentially aliased match.
                 matched = guess
             if self.p['mode'] == 'localization':
-                # Cache indexed local targets and their GICP covariances.
-                # The full saved/display map is never cropped or overwritten.
-                targets = self.localization_target.get(guess[:3,3], need_coarse=not seeded)
-                target_count = len(targets.fine.points)
-                if not seeded:
-                    coarse_source = bounded_cloud(input_points, self.p['localization_coarse_voxel'],
-                                                  min(3000, self.p['localization_max_source_points']))
-                    coarse = align(coarse_source, targets.coarse, guess,
-                                   correspondence=self.p['localization_initial_correspondence'],
-                                   min_fitness=self.p['localization_min_fitness'], max_rmse=0.60,
-                                   max_translation=self.p['localization_initial_max_translation'],
-                                   max_rotation=np.deg2rad(self.p['localization_initial_max_rotation_degrees']),
-                                   iterations=self.p['localization_coarse_iterations'],
-                                   relative_fitness=1e-4, relative_rmse=1e-4)
-                    require_match(coarse, 'Initial coarse GICP ')
-                    matched = coarse.transform
-                result = align(source, targets.fine, matched,
-                               correspondence=self.p['localization_correspondence'],
-                               min_fitness=self.p['localization_min_fitness'],
-                               max_rmse=self.p['localization_max_rmse'],
-                               max_translation=(self.p['localization_max_translation'] if seeded else
-                                                self.p['localization_initial_max_translation']),
-                               max_rotation=np.deg2rad(self.p['localization_max_rotation_degrees'] if seeded else
-                                                      self.p['localization_initial_max_rotation_degrees']),
-                               iterations=self.p['localization_fine_iterations'], innovation_guess=guess,
-                               relative_fitness=1e-4, relative_rmse=1e-4)
-                require_match(result, 'Fine GICP ', diagnostics=(
+                reply = self.call_localization('solve', source_received, source_stamp,
+                                               input_points, guess, seeded)
+                registration_count, target_count = reply['source_count'], reply['target_count']
+                result = Match(**reply['match'])
+                prefix = 'Initial coarse GICP ' if reply['stage'] == 'coarse' else 'Fine GICP '
+                require_match(result, prefix, diagnostics=(
                     f'limits fitness>={self.p["localization_min_fitness"]:.3f} '
                     f'rmse<={self.p["localization_max_rmse"]:.3f}m; '
                     f'source_points={registration_count} target_points={target_count}; '
@@ -789,8 +797,12 @@ class Mapper(Node):
                                  if self.p['mode'] == 'localization' and seeded else new_correction)
             matched = output_correction@odom_base
             mapped_points = transform_points(input_points,matched)
-            registered = cloud(mapped_points,self.p['map_voxel_size'])
-            new = np.asarray(registered.points)
+            if localizing:
+                new = self.call_localization('voxel_output', source_received, source_stamp,
+                                             mapped_points, self.p['map_voxel_size'])
+            else:
+                registered = cloud(mapped_points,self.p['map_voxel_size'])
+                new = np.asarray(registered.points)
             header = Header(stamp=message.header.stamp,frame_id=self.p['map_frame'])
             registered_message = xyz_message(header,new)
             # Prepare optional exports before committing the accepted scan.
@@ -984,6 +996,8 @@ class Mapper(Node):
         return publish
 
     def destroy_node(self):
+        if getattr(self, 'localization_worker', None) is not None:
+            self.localization_worker.close()
         if getattr(self, 'recovery_worker', None) is not None:
             self.recovery_worker.close()
         if getattr(self, 'loop_worker', None) is not None:
@@ -1009,6 +1023,15 @@ class Mapper(Node):
             return
         stamp = Time.from_msg(message.header.stamp)
         age = (self.get_clock().now()-stamp).nanoseconds/1e9
+        entered = time.monotonic()
+        previous = getattr(self, 'navigation_odom_timing', {})
+        last = previous.get('entered')
+        # This callback owns its group. Publish an immutable timing snapshot
+        # without waiting for the registration-state lock or changing stamps.
+        self.navigation_odom_timing = dict(
+            received=previous.get('received', 0)+1, entered=entered,
+            source_age_s=round(age, 5),
+            callback_gap_s=None if last is None else round(entered-last, 5))
         if stamp.nanoseconds <= 0 or not 0 <= age <= self.p['localization_odom_timeout']:
             return
         odom = TransformStamped()
@@ -1028,7 +1051,12 @@ class Mapper(Node):
         if self.external_backend:
             # Accepted-scan callback owns gicp_odom->odom in this mode.
             return
-        with self.lock:
+        # The odometry callback has already inserted its measured edge in the
+        # TF cache. Never hold up subsequent odometry while a match commit owns
+        # the state lock; the 50 Hz timer retries this optional publication.
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
             try:
                 odom = self.buffer.lookup_transform('odom','base_link',Time())
             except TransformException:
@@ -1078,6 +1106,8 @@ class Mapper(Node):
             transforms.append(footprint)
             self.broadcaster.sendTransform(transforms)
             self.last_tf_stamp = stamp.nanoseconds
+        finally:
+            self.lock.release()
 
     def publish_map(self):
         if self.external_backend and not self.map_pub.get_subscription_count():

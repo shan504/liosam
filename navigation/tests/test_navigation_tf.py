@@ -155,6 +155,52 @@ class NavigationTF(unittest.TestCase):
                 np.testing.assert_allclose(matrix(correction.transform)@body@matrix(footprint.transform),
                                            planar_pose(n.correction@body), atol=1e-12)
 
+    def test_busy_commit_never_blocks_odometry_cache_and_timer_retries_original_stamp(self):
+        n = self.node
+        self.prime(np.eye(4))
+        acquired, release, received = threading.Event(), threading.Event(), threading.Event()
+        failures = []
+
+        def hold_commit_lock():
+            with n.lock:
+                acquired.set()
+                release.wait(2.)
+
+        def ingest():
+            try:
+                n.receive_navigation_odometry(odometry(self.now-10_000_000, np.eye(4)))
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                received.set()
+
+        owner = threading.Thread(target=hold_commit_lock)
+        owner.start()
+        self.assertTrue(acquired.wait(1.))
+        receiver = threading.Thread(target=ingest)
+        receiver.start()
+        try:
+            self.assertTrue(received.wait(.5), 'odometry callback waited on the mapping state lock')
+            self.assertEqual(failures, [])
+            self.assertEqual(ClockTime.from_msg(n.buffer.latest.header.stamp).nanoseconds,
+                             self.now-10_000_000)
+            self.assertEqual(n.navigation_odom_timing['received'], 1)
+            self.assertEqual(n.navigation_odom_timing['source_age_s'], .01)
+            n.broadcaster.sendTransform.assert_not_called()
+            self.assertIsNone(n.last_tf_stamp)
+        finally:
+            release.set()
+            owner.join(1.)
+            receiver.join(1.)
+        # The ordinary timer retries the original measurement, without
+        # replacing its stamp or refreshing accepted localization time.
+        accepted = n.last_accepted
+        n.publish_correction()
+        edges = n.broadcaster.sendTransform.call_args.args[0]
+        self.assertTrue(all(ClockTime.from_msg(edge.header.stamp).nanoseconds ==
+                            self.now-10_000_000 for edge in edges))
+        self.assertEqual(n.last_accepted, accepted)
+
     def test_drops_bad_frames_poses_old_and_future_odometry(self):
         self.prime(np.eye(4))
         good = odometry(self.now-10_000_000, np.eye(4))
@@ -170,6 +216,19 @@ class NavigationTF(unittest.TestCase):
             self.node.receive_navigation_odometry(msg)
         self.assertIsNone(self.node.buffer.latest)
         self.node.broadcaster.sendTransform.assert_not_called()
+
+    def test_input_timing_reports_rejected_stale_data_without_renewing_it(self):
+        n = self.node
+        self.prime(np.eye(4))
+        n.receive_navigation_odometry(odometry(self.now-10_000_000, np.eye(4)))
+        accepted = n.buffer.latest
+        with patch('time.monotonic', return_value=500.12):
+            n.receive_navigation_odometry(odometry(self.now-650_000_000, np.eye(4)))
+        self.assertIs(n.buffer.latest, accepted)
+        self.assertEqual(n.navigation_odom_timing['received'], 2)
+        self.assertEqual(n.navigation_odom_timing['source_age_s'], .65)
+        self.assertEqual(n.navigation_odom_timing['callback_gap_s'], .12)
+        self.assertEqual(ClockTime.from_msg(accepted.header.stamp).nanoseconds, self.now-10_000_000)
 
     def test_invalid_localization_never_renews_map_tf_but_keeps_measured_body_projection(self):
         for fault in ['no_match', 'match_timeout', 'cloud_timeout', 'budget']:
