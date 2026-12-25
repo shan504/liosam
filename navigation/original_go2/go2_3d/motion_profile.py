@@ -1,7 +1,7 @@
 """Shared navigation limits and the dedicated path-alignment turn rate."""
 import math
 
-LINEAR_SPEED = 0.40
+LINEAR_SPEED = 0.80
 TRACKING_YAW_SPEED = 1.20
 # Wider turning trial requested after weak yaw response in the field.
 # DWB/shim must validate the stronger turn before it reaches the bridge.
